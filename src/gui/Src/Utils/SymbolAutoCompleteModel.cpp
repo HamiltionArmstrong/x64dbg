@@ -1,6 +1,6 @@
 #include "SymbolAutoCompleteModel.h"
 #include "MiscUtil.h"
-#include "Configuration.h"
+#include <Configuration.h>
 
 SymbolAutoCompleteModel::SymbolAutoCompleteModel(std::function<QString()> getTextProc, QObject* parent)
     : QAbstractItemModel(parent),
@@ -14,16 +14,19 @@ SymbolAutoCompleteModel::SymbolAutoCompleteModel(std::function<QString()> getTex
 
 QModelIndex SymbolAutoCompleteModel::parent(const QModelIndex & child) const
 {
+    Q_UNUSED(child);
     return QModelIndex();
 }
 
 QModelIndex SymbolAutoCompleteModel::index(int row, int column, const QModelIndex & parent) const
 {
+    Q_UNUSED(parent);
     return createIndex(row, column);
 }
 
 int SymbolAutoCompleteModel::rowCount(const QModelIndex & parent) const
 {
+    Q_UNUSED(parent);
     if(DbgIsDebugging())
     {
         QString text = mGetTextProc();
@@ -42,6 +45,7 @@ int SymbolAutoCompleteModel::rowCount(const QModelIndex & parent) const
 
 int SymbolAutoCompleteModel::columnCount(const QModelIndex & parent) const
 {
+    Q_UNUSED(parent);
     return 1;
 }
 
@@ -62,7 +66,7 @@ QVariant SymbolAutoCompleteModel::data(const QModelIndex & index, int role) cons
             }
             else if(role == Qt::DecorationRole)
             {
-                return QVariant(DIcon("functions.png"));
+                return QVariant(DIcon("functions"));
             }
         }
     }
@@ -71,7 +75,7 @@ QVariant SymbolAutoCompleteModel::data(const QModelIndex & index, int role) cons
 
 void SymbolAutoCompleteModel::update() const
 {
-    QString text = "*!" + mGetTextProc() + "*";
+    QString text = mGetTextProc();
     if(text == lastAutocompleteText)
         return;
     char* data[MAXAUTOCOMPLETEENTRY];

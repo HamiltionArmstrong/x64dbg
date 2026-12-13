@@ -1,72 +1,109 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif // NOMINMAX
+
 #include "zydis_wrapper.h"
-#include <Zydis/src/FormatHelper.h>
-#include <windows.h>
+#include <algorithm>
+#include <stdexcept>
+#include <cstring>
+#include <cinttypes>
 
-bool Zydis::mInitialized = false;
-ZydisDecoder Zydis::mDecoder;
-ZydisFormatter Zydis::mFormatter;
-
-void Zydis::GlobalInitialize()
+static const char* ZydisMnemonicGetStringHook(ZydisMnemonic mnemonic)
 {
-    if(!mInitialized)
+    switch(mnemonic)
     {
-        mInitialized = true;
-#ifdef _WIN64
-        ZydisDecoderInit(&mDecoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_ADDRESS_WIDTH_64);
-#else //x86
-        ZydisDecoderInit(&mDecoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_ADDRESS_WIDTH_32);
-#endif //_WIN64
-        ZydisFormatterInit(&mFormatter, ZYDIS_FORMATTER_STYLE_INTEL);
-        ZydisFormatterSetProperty(&mFormatter, ZYDIS_FORMATTER_PROP_HEX_PADDING_ADDR, 0);
-        ZydisFormatterSetProperty(&mFormatter, ZYDIS_FORMATTER_PROP_HEX_PADDING_DISP, 0);
-        ZydisFormatterSetProperty(&mFormatter, ZYDIS_FORMATTER_PROP_HEX_PADDING_IMM, 0);
+    case ZYDIS_MNEMONIC_JZ:
+        return "je";
+    case ZYDIS_MNEMONIC_JNZ:
+        return "jne";
+    case ZYDIS_MNEMONIC_JNBE:
+        return "ja";
+    case ZYDIS_MNEMONIC_JNB:
+        return "jae";
+    case ZYDIS_MNEMONIC_JNLE:
+        return "jg";
+    case ZYDIS_MNEMONIC_JNL:
+        return "jge";
+    case ZYDIS_MNEMONIC_CMOVNBE:
+        return "cmova";
+    case ZYDIS_MNEMONIC_CMOVNB:
+        return "cmovae";
+    case ZYDIS_MNEMONIC_CMOVZ:
+        return "cmove";
+    case ZYDIS_MNEMONIC_CMOVNLE:
+        return "cmovg";
+    case ZYDIS_MNEMONIC_CMOVNL:
+        return "cmovge";
+    case ZYDIS_MNEMONIC_CMOVNZ:
+        return "cmovne";
+    case ZYDIS_MNEMONIC_SETNBE:
+        return "seta";
+    case ZYDIS_MNEMONIC_SETNB:
+        return "setae";
+    case ZYDIS_MNEMONIC_SETZ:
+        return "sete";
+    case ZYDIS_MNEMONIC_SETNLE:
+        return "setg";
+    case ZYDIS_MNEMONIC_SETNL:
+        return "setge";
+    case ZYDIS_MNEMONIC_SETNZ:
+        return "setne";
+    default:
+        return ZydisMnemonicGetString(mnemonic);
     }
 }
 
-void Zydis::GlobalFinalize()
+
+Zydis::Zydis(bool disasm64)
 {
-    mInitialized = false;
+    Reset(disasm64);
+    ZydisFormatterInit(&mFormatter, ZYDIS_FORMATTER_STYLE_INTEL);
+    ZydisFormatterSetProperty(&mFormatter, ZYDIS_FORMATTER_PROP_FORCE_SIZE, ZYAN_TRUE);
+    ZydisFormatterSetProperty(&mFormatter, ZYDIS_FORMATTER_PROP_FORCE_SEGMENT, ZYAN_TRUE);
 }
 
-Zydis::Zydis()
-    : mSuccess(false),
-      mVisibleOpCount(0)
+void Zydis::Reset(bool disasm64)
 {
-    GlobalInitialize();
+    mSuccess = false;
+    mDisasm64 = disasm64;
+
     memset(&mInstr, 0, sizeof(mInstr));
+    if(disasm64)
+        ZydisDecoderInit(&mDecoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
+    else
+        ZydisDecoderInit(&mDecoder, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
 }
 
-Zydis::~Zydis()
-{
-}
-
-bool Zydis::Disassemble(size_t addr, const unsigned char data[MAX_DISASM_BUFFER])
+bool Zydis::Disassemble(uint64_t addr, const unsigned char data[MAX_DISASM_BUFFER])
 {
     return Disassemble(addr, data, MAX_DISASM_BUFFER);
 }
 
-bool Zydis::Disassemble(size_t addr, const unsigned char* data, int size)
+bool Zydis::Disassemble(uint64_t addr, const unsigned char* data, size_t size)
 {
-    if(!data || !size)
+    if(data == nullptr || size == 0)
         return false;
 
+    mAddr = addr;
     mSuccess = false;
 
     // Decode instruction.
-    if(!ZYDIS_SUCCESS(ZydisDecoderDecodeBuffer(&mDecoder, data, size, addr, &mInstr)))
+    if(!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&mDecoder, data, size, &mInstr.info, mInstr.operands)))
         return false;
 
     // Format it to human readable representation.
-    if(!ZYDIS_SUCCESS(ZydisFormatterFormatInstruction(
-                          &mFormatter,
-                          const_cast<ZydisDecodedInstruction*>(&mInstr),
-                          mInstrText,
-                          sizeof(mInstrText))))
+    if(!ZYAN_SUCCESS(ZydisFormatterFormatInstruction(
+                         &mFormatter,
+                         &mInstr.info,
+                         mInstr.operands,
+                         mInstr.info.operand_count,
+                         mInstrText,
+                         sizeof(mInstrText),
+                         mAddr,
+                         nullptr)))
         return false;
 
-    // Count explicit operands.
-    mVisibleOpCount = 0;
-    for(size_t i = 0; i < mInstr.operandCount; ++i)
+    for(ZyanU8 i = 0; i < mInstr.info.operand_count; ++i)
     {
         auto & op = mInstr.operands[i];
 
@@ -74,10 +111,10 @@ bool Zydis::Disassemble(size_t addr, const unsigned char* data, int size)
         // Once, at some point in time, the disassembler is abstracted away more and more,
         // we should probably refrain from hacking the Zydis data structure and perform
         // such transformations in the getters instead.
-        if(op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.isRelative)
+        if(op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative)
         {
-            ZydisCalcAbsoluteAddress(&mInstr, &op, &op.imm.value.u);
-            op.imm.isRelative = false; //hack to prevent OperandText from returning bogus values
+            ZydisCalcAbsoluteAddress(&mInstr.info, &op, mAddr, &op.imm.value.u);
+            op.imm.is_relative = false; //hack to prevent OperandText from returning bogus values
         }
         else if(op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
                 op.mem.base == ZYDIS_REGISTER_NONE &&
@@ -85,28 +122,23 @@ bool Zydis::Disassemble(size_t addr, const unsigned char* data, int size)
                 op.mem.disp.value != 0)
         {
             //TODO: what is this used for?
-            ZydisCalcAbsoluteAddress(&mInstr, &op, (uint64_t*)&op.mem.disp.value);
+            ZydisCalcAbsoluteAddress(&mInstr.info, &op, mAddr, (uint64_t*)&op.mem.disp.value);
         }
-
-        if(op.visibility == ZYDIS_OPERAND_VISIBILITY_HIDDEN)
-            break;
-
-        ++mVisibleOpCount;
     }
 
     mSuccess = true;
     return true;
 }
 
-bool Zydis::DisassembleSafe(size_t addr, const unsigned char* data, int size)
+bool Zydis::DisassembleSafe(uint64_t addr, const unsigned char* data, size_t size)
 {
     unsigned char dataSafe[MAX_DISASM_BUFFER];
     memset(dataSafe, 0, sizeof(dataSafe));
-    memcpy(dataSafe, data, min(MAX_DISASM_BUFFER, size_t(size)));
+    memcpy(dataSafe, data, std::min(sizeof(dataSafe), size));
     return Disassemble(addr, dataSafe);
 }
 
-const ZydisDecodedInstruction* Zydis::GetInstr() const
+const ZydisDisassembledInstruction* Zydis::GetInstr() const
 {
     if(!Success())
         return nullptr;
@@ -143,75 +175,44 @@ const char* Zydis::RegName(ZydisRegister reg) const
     }
 }
 
-std::string Zydis::OperandText(int opindex) const
+std::string Zydis::OperandText(uint8_t opindex) const
 {
-    if(!Success() || opindex >= mInstr.operandCount)
-        return "";
+    if(!Success() || opindex >= mInstr.info.operand_count)
+        return {};
 
     auto & op = mInstr.operands[opindex];
+    char buf[200] = {};
+    if(!ZYAN_SUCCESS(ZydisFormatterFormatOperand(&this->mFormatter, &mInstr.info, &op, buf, sizeof(buf), mAddr, nullptr)))
+        return {};
 
-    ZydisFormatterHookType type;
-    switch(op.type)
-    {
-    case ZYDIS_OPERAND_TYPE_IMMEDIATE:
-        type = ZYDIS_FORMATTER_HOOK_FORMAT_OPERAND_IMM;
-        break;
-    case ZYDIS_OPERAND_TYPE_MEMORY:
-        type = ZYDIS_FORMATTER_HOOK_FORMAT_OPERAND_MEM;
-        break;
-    case ZYDIS_OPERAND_TYPE_REGISTER:
-        type = ZYDIS_FORMATTER_HOOK_FORMAT_OPERAND_REG;
-        break;
-    case ZYDIS_OPERAND_TYPE_POINTER:
-        type = ZYDIS_FORMATTER_HOOK_FORMAT_OPERAND_PTR;
-        break;
-    default:
-        return "";
-    }
-
-    //Get the operand format function.
-    ZydisFormatterFormatOperandFunc fmtFunc = nullptr;
-    if(!ZYDIS_SUCCESS(ZydisFormatterSetHook(&mFormatter, type, (const void**)&fmtFunc)))
-        return "";
-
-    //Format the operand.
-    char buf[200] = "";
-    auto bufPtr = buf;
-    fmtFunc(
-        &mFormatter,
-        &bufPtr,
-        sizeof(buf),
-        &mInstr,
-        &op,
-        nullptr
-    );
-
-    //Remove [] from memory operands
-    std::string result;
+    //Extract only the part inside the []
     if(op.type == ZYDIS_OPERAND_TYPE_MEMORY)
     {
-        result = buf + 1;
-        result.pop_back();
+        auto openBracket = strchr(buf, '[');
+        if(openBracket)
+        {
+            std::string result;
+            result = openBracket + 1;
+            if(result.back() == ']')
+                result.pop_back();
+            return result;
+        }
     }
-    else
-        result = buf;
-
-    return std::move(result);
+    return buf;
 }
 
-int Zydis::Size() const
+uint8_t Zydis::Size() const
 {
     if(!Success())
         return 1;
-    return GetInstr()->length;
+    return GetInstr()->info.length;
 }
 
-size_t Zydis::Address() const
+uint64_t Zydis::Address() const
 {
     if(!Success())
         return 0;
-
-    return size_t(GetInstr()->instrAddress);
+    return mAddr;
 }
 
 bool Zydis::IsFilling() const
@@ -219,7 +220,7 @@ bool Zydis::IsFilling() const
     if(!Success())
         return false;
 
-    switch(mInstr.mnemonic)
+    switch(mInstr.info.mnemonic)
     {
     case ZYDIS_MNEMONIC_NOP:
     case ZYDIS_MNEMONIC_INT3:
@@ -229,24 +230,24 @@ bool Zydis::IsFilling() const
     }
 }
 
-bool Zydis::IsBranchType(std::underlying_type_t<BranchType> bt) const
+bool Zydis::IsBranchType(std::underlying_type<BranchType>::type bt) const
 {
     if(!Success())
         return false;
 
-    std::underlying_type_t<BranchType> ref = 0;
+    std::underlying_type<BranchType>::type ref = 0;
     const auto & op0 = mInstr.operands[0];
 
-    switch(mInstr.mnemonic)
+    switch(mInstr.info.mnemonic)
     {
     case ZYDIS_MNEMONIC_RET:
-        ref = (mInstr.attributes & ZYDIS_ATTRIB_IS_FAR_BRANCH) ? BTFarRet : BTRet;
+        ref = (mInstr.info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? BTFarRet : BTRet;
         break;
     case ZYDIS_MNEMONIC_CALL:
-        ref = (mInstr.attributes & ZYDIS_ATTRIB_IS_FAR_BRANCH) ? BTFarCall : BTCall;
+        ref = (mInstr.info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? BTFarCall : BTCall;
         break;
     case ZYDIS_MNEMONIC_JMP:
-        ref = (mInstr.attributes & ZYDIS_ATTRIB_IS_FAR_BRANCH) ? BTFarJmp : BTUncondJmp;
+        ref = (mInstr.info.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR) ? BTFarJmp : BTUncondJmp;
         break;
     case ZYDIS_MNEMONIC_JB:
     case ZYDIS_MNEMONIC_JBE:
@@ -316,8 +317,8 @@ bool Zydis::IsBranchType(std::underlying_type_t<BranchType> bt) const
 ZydisMnemonic Zydis::GetId() const
 {
     if(!Success())
-        DebugBreak();
-    return mInstr.mnemonic;
+        return ZYDIS_MNEMONIC_INVALID;
+    return mInstr.info.mnemonic;
 }
 
 std::string Zydis::InstructionText(bool replaceRipRelative) const
@@ -326,9 +327,9 @@ std::string Zydis::InstructionText(bool replaceRipRelative) const
         return "???";
 
     std::string result = mInstrText;
-#ifdef _WIN64
+
     // TODO (ath): We can do that a whole lot sexier using formatter hooks
-    if(replaceRipRelative)
+    if(mDisasm64 && replaceRipRelative)
     {
         //replace [rip +/- 0x?] with the actual address
         bool ripPlus = true;
@@ -341,40 +342,57 @@ std::string Zydis::InstructionText(bool replaceRipRelative) const
         if(found != std::string::npos)
         {
             auto wVA = Address();
-            auto end = result.find("]", found);
+            auto end = result.find(']', found);
             auto ripStr = result.substr(found + 1, end - found - 1);
             uint64_t offset;
-            sscanf_s(ripStr.substr(ripStr.rfind(' ') + 1).c_str(), "%llX", &offset);
+#ifdef _MSC_VER
+            sscanf_s(ripStr.substr(ripStr.rfind(' ') + 1).c_str(), "%" PRIx64, &offset);
+#else
+            sscanf(ripStr.substr(ripStr.rfind(' ') + 1).c_str(), "%" PRIx64, &offset);
+#endif // _MSC_VER
             auto dest = ripPlus ? (wVA + offset + Size()) : (wVA - offset + Size());
             char buf[20];
-            sprintf_s(buf, "0x%llx", dest);
+#ifdef _MSC_VER
+            sprintf_s(buf, "0x%" PRIx64, dest);
+#else
+            snprintf(buf, sizeof(buf), "0x%" PRIx64, dest);
+#endif // _MSC_VER
             result.replace(found + 1, ripStr.length(), buf);
         }
     }
-#endif //_WIN64
 
     return result;
 }
 
-int Zydis::OpCount() const
+
+uint8_t Zydis::TotalOpCount() const
 {
     if(!Success())
         return 0;
-    return mVisibleOpCount;
+    return mInstr.info.operand_count;
 }
 
-const ZydisDecodedOperand & Zydis::operator[](int index) const
+uint8_t Zydis::OpCount() const
 {
-    if(!Success() || index < 0 || index >= OpCount())
-        DebugBreak();
+    if(!Success())
+        return 0;
+    return mInstr.info.operand_count_visible;
+}
+
+const ZydisDecodedOperand & Zydis::operator[](uint8_t index) const
+{
+    if(!Success() || index >= TotalOpCount())
+        throw std::out_of_range("Operand out of range");
     return mInstr.operands[index];
 }
 
-static bool isSafe64NopRegOp(const ZydisDecodedOperand & op)
+bool Zydis::IsSafeNopRegOp(const ZydisDecodedOperand & op) const
 {
+    if(!mDisasm64)
+        return true;
+
     if(op.type != ZYDIS_OPERAND_TYPE_REGISTER)
         return true; //a non-register is safe
-#ifdef _WIN64
     switch(op.reg.value)
     {
     case ZYDIS_REGISTER_EAX:
@@ -385,13 +403,66 @@ static bool isSafe64NopRegOp(const ZydisDecodedOperand & op)
     case ZYDIS_REGISTER_ESP:
     case ZYDIS_REGISTER_ESI:
     case ZYDIS_REGISTER_EDI:
+    case ZYDIS_REGISTER_R8D:
+    case ZYDIS_REGISTER_R9D:
+    case ZYDIS_REGISTER_R10D:
+    case ZYDIS_REGISTER_R11D:
+    case ZYDIS_REGISTER_R12D:
+    case ZYDIS_REGISTER_R13D:
+    case ZYDIS_REGISTER_R14D:
+    case ZYDIS_REGISTER_R15D:
         return false; //32 bit register modifications clear the high part of the 64 bit register
     default:
         return true; //all other registers are safe
     }
-#else
-    return true;
-#endif //_WIN64
+}
+
+bool Zydis::IsRepeated() const
+{
+    if(!Success())
+        return false;
+
+    // https://www.felixcloutier.com/x86/rep:repe:repz:repne:repnz
+    // Only string instructions repeat under F3/F2; elsewhere the prefix is a hint or padding.
+    switch(mInstr.info.mnemonic)
+    {
+    // INS
+    case ZYDIS_MNEMONIC_INSB:
+    case ZYDIS_MNEMONIC_INSW:
+    case ZYDIS_MNEMONIC_INSD:
+    // OUTS
+    case ZYDIS_MNEMONIC_OUTSB:
+    case ZYDIS_MNEMONIC_OUTSW:
+    case ZYDIS_MNEMONIC_OUTSD:
+    // MOVS
+    case ZYDIS_MNEMONIC_MOVSB:
+    case ZYDIS_MNEMONIC_MOVSW:
+    case ZYDIS_MNEMONIC_MOVSD:
+    case ZYDIS_MNEMONIC_MOVSQ:
+    // LODS
+    case ZYDIS_MNEMONIC_LODSB:
+    case ZYDIS_MNEMONIC_LODSW:
+    case ZYDIS_MNEMONIC_LODSD:
+    case ZYDIS_MNEMONIC_LODSQ:
+    // STOS
+    case ZYDIS_MNEMONIC_STOSB:
+    case ZYDIS_MNEMONIC_STOSW:
+    case ZYDIS_MNEMONIC_STOSD:
+    case ZYDIS_MNEMONIC_STOSQ:
+    // CMPS
+    case ZYDIS_MNEMONIC_CMPSB:
+    case ZYDIS_MNEMONIC_CMPSW:
+    case ZYDIS_MNEMONIC_CMPSD:
+    case ZYDIS_MNEMONIC_CMPSQ:
+    // SCAS
+    case ZYDIS_MNEMONIC_SCASB:
+    case ZYDIS_MNEMONIC_SCASW:
+    case ZYDIS_MNEMONIC_SCASD:
+    case ZYDIS_MNEMONIC_SCASQ:
+        return (mInstr.info.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPZ | ZYDIS_ATTRIB_HAS_REPNZ)) != 0;
+    default:
+        return false;
+    }
 }
 
 bool Zydis::IsNop() const
@@ -401,7 +472,7 @@ bool Zydis::IsNop() const
 
     const auto & ops = mInstr.operands;
 
-    switch(mInstr.mnemonic)
+    switch(mInstr.info.mnemonic)
     {
     case ZYDIS_MNEMONIC_NOP:
     case ZYDIS_MNEMONIC_PAUSE:
@@ -434,7 +505,7 @@ bool Zydis::IsNop() const
         return ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER
                && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER
                && ops[0].reg.value == ops[1].reg.value
-               && isSafe64NopRegOp(ops[0]);
+               && IsSafeNopRegOp(ops[0]);
     case ZYDIS_MNEMONIC_LEA:
     {
         // lea eax, [eax + 0]
@@ -445,7 +516,7 @@ bool Zydis::IsNop() const
                && mem.disp.value == 0
                && ((mem.index == ZYDIS_REGISTER_NONE && mem.base == reg) ||
                    (mem.index == reg && mem.base == ZYDIS_REGISTER_NONE && mem.scale == 1))
-               && isSafe64NopRegOp(ops[0]);
+               && IsSafeNopRegOp(ops[0]);
     }
     case ZYDIS_MNEMONIC_JB:
     case ZYDIS_MNEMONIC_JBE:
@@ -469,7 +540,7 @@ bool Zydis::IsNop() const
     case ZYDIS_MNEMONIC_JRCXZ:
     case ZYDIS_MNEMONIC_JS:
     case ZYDIS_MNEMONIC_JZ:
-        // jmp 0
+        // jmp $0
         return ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
                && ops[0].imm.value.u == this->Address() + this->Size();
     case ZYDIS_MNEMONIC_SHL:
@@ -480,14 +551,14 @@ bool Zydis::IsNop() const
         // shl eax, 0
         return ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
                && ops[1].imm.value.u == 0
-               && isSafe64NopRegOp(ops[0]);
+               && IsSafeNopRegOp(ops[0]);
     case ZYDIS_MNEMONIC_SHLD:
     case ZYDIS_MNEMONIC_SHRD:
         // shld eax, ebx, 0
         return ops[2].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
                && ops[2].imm.value.u == 0
-               && isSafe64NopRegOp(ops[0])
-               && isSafe64NopRegOp(ops[1]);
+               && IsSafeNopRegOp(ops[0])
+               && IsSafeNopRegOp(ops[1]);
     default:
         return false;
     }
@@ -498,7 +569,7 @@ bool Zydis::IsPushPop() const
     if(!Success())
         return false;
 
-    switch(mInstr.meta.category)
+    switch(mInstr.info.meta.category)
     {
     case ZYDIS_CATEGORY_PUSH:
     case ZYDIS_CATEGORY_POP:
@@ -514,74 +585,41 @@ bool Zydis::IsUnusual() const
     if(!Success())
         return false;
 
-    auto id = mInstr.mnemonic;
-    return mInstr.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED
-           || id == ZYDIS_MNEMONIC_RDTSC
+    auto id = mInstr.info.mnemonic;
+    return mInstr.info.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED
+           || mInstr.info.meta.category == ZYDIS_CATEGORY_IO
+           || mInstr.info.meta.category == ZYDIS_CATEGORY_IOSTRINGOP
+           || mInstr.info.meta.category == ZYDIS_CATEGORY_RDWRFSGS
+           || mInstr.info.meta.category == ZYDIS_CATEGORY_SGX
+           || mInstr.info.meta.category == ZYDIS_CATEGORY_INTERRUPT
            || id == ZYDIS_MNEMONIC_SYSCALL
            || id == ZYDIS_MNEMONIC_SYSENTER
            || id == ZYDIS_MNEMONIC_CPUID
+           || id == ZYDIS_MNEMONIC_RDTSC
            || id == ZYDIS_MNEMONIC_RDTSCP
            || id == ZYDIS_MNEMONIC_RDRAND
            || id == ZYDIS_MNEMONIC_RDSEED
+           || id == ZYDIS_MNEMONIC_RDPID
+           || id == ZYDIS_MNEMONIC_RDPKRU
+           // || id == ZYDIS_MNEMONIC_RDPRU
            || id == ZYDIS_MNEMONIC_UD1
-           || id == ZYDIS_MNEMONIC_UD2;
+           || id == ZYDIS_MNEMONIC_UD2
+           || id == ZYDIS_MNEMONIC_VMCALL
+           || id == ZYDIS_MNEMONIC_VMFUNC
+           || id == ZYDIS_MNEMONIC_OUTSB
+           || id == ZYDIS_MNEMONIC_OUTSW
+           || id == ZYDIS_MNEMONIC_OUTSD
+           || id == ZYDIS_MNEMONIC_WRPKRU;
 }
 
 std::string Zydis::Mnemonic() const
 {
     if(!Success())
         return "???";
-
-    switch(mInstr.mnemonic)
-    {
-    case ZYDIS_MNEMONIC_JZ:
-        return "je";
-    case ZYDIS_MNEMONIC_JNZ:
-        return "jne";
-    case ZYDIS_MNEMONIC_JNBE:
-        return "ja";
-    case ZYDIS_MNEMONIC_JNB:
-        return "jae";
-    case ZYDIS_MNEMONIC_JNLE:
-        return "jg";
-    case ZYDIS_MNEMONIC_JNL:
-        return "jge";
-    case ZYDIS_MNEMONIC_CMOVNBE:
-        return "cmova";
-    case ZYDIS_MNEMONIC_CMOVNB:
-        return "cmovae";
-    case ZYDIS_MNEMONIC_CMOVZ:
-        return "cmove";
-    case ZYDIS_MNEMONIC_CMOVNLE:
-        return "cmovg";
-    case ZYDIS_MNEMONIC_CMOVNL:
-        return "cmovge";
-    case ZYDIS_MNEMONIC_CMOVNZ:
-        return "cmovne";
-    case ZYDIS_MNEMONIC_SETNBE:
-        return "seta";
-    case ZYDIS_MNEMONIC_SETNB:
-        return "setae";
-    case ZYDIS_MNEMONIC_SETZ:
-        return "sete";
-    case ZYDIS_MNEMONIC_SETNLE:
-        return "setg";
-    case ZYDIS_MNEMONIC_SETNL:
-        return "setge";
-    case ZYDIS_MNEMONIC_SETNZ:
-        return "setne";
-    default:
-        return ZydisMnemonicGetString(mInstr.mnemonic);
-    }
+    return ZydisMnemonicGetStringHook(mInstr.info.mnemonic);
 }
 
-std::string Zydis::MnemonicId() const
-{
-    // Zydis doesn't have instruction IDs.
-    return Mnemonic();
-}
-
-const char* Zydis::MemSizeName(int size) const
+const char* Zydis::MemSizeName(size_t size) const
 {
     switch(size)
     {
@@ -612,30 +650,32 @@ const char* Zydis::MemSizeName(int size) const
     }
 }
 
-size_t Zydis::BranchDestination() const
+uint64_t Zydis::BranchDestination() const
 {
     if(!Success()
             || mInstr.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE
             /*|| !mInstr.operands[0].imm.isRelative HACKED*/)
         return 0;
 
-    return size_t(mInstr.operands[0].imm.value.u);
+    return uint64_t(mInstr.operands[0].imm.value.u);
 }
 
-size_t Zydis::ResolveOpValue(int opindex, const std::function<size_t(ZydisRegister)> & resolveReg) const
+uint64_t Zydis::ResolveOpValue(uint8_t opindex, const std::function<uint64_t(ZydisRegister)> & resolveReg) const
 {
-    size_t dest = 0;
+    uint64_t dest = 0;
     const auto & op = mInstr.operands[opindex];
     switch(op.type)
     {
     case ZYDIS_OPERAND_TYPE_IMMEDIATE:
-        dest = size_t(op.imm.value.u);
+        dest = uint64_t(op.imm.value.u);
+        if(!IsBranchType(Zydis::BTJmp | Zydis::BTCall | Zydis::BTLoop | Zydis::BTXbegin))
+            dest &= (uint64_t(-1) >> (sizeof(uint64_t) * 8 - mInstr.info.operand_width));
         break;
     case ZYDIS_OPERAND_TYPE_REGISTER:
         dest = resolveReg(op.reg.value);
         break;
     case ZYDIS_OPERAND_TYPE_MEMORY:
-        dest = size_t(op.mem.disp.value);
+        dest = uint64_t(op.mem.disp.value);
         if(op.mem.base == ZYDIS_REGISTER_RIP) //rip-relative
             dest += Address() + Size();
         else
@@ -647,20 +687,38 @@ size_t Zydis::ResolveOpValue(int opindex, const std::function<size_t(ZydisRegist
     return dest;
 }
 
-bool Zydis::IsBranchGoingToExecute(size_t cflags, size_t ccx) const
+Zydis::VectorElementType Zydis::getVectorElementType(uint8_t opindex) const
+{
+    if(!Success())
+        return Zydis::VETDefault;
+    if(opindex >= mInstr.info.operand_count)
+        return Zydis::VETDefault;
+    const auto & op = mInstr.operands[opindex];
+    switch(op.element_type)
+    {
+    case ZYDIS_ELEMENT_TYPE_FLOAT32:
+        return Zydis::VETFloat32;
+    case ZYDIS_ELEMENT_TYPE_FLOAT64:
+        return Zydis::VETFloat64;
+    default:
+        return Zydis::VETDefault;
+    }
+}
+
+bool Zydis::IsBranchGoingToExecute(uint32_t eflags, uint64_t ccx) const
 {
     if(!Success())
         return false;
-    return IsBranchGoingToExecute(mInstr.mnemonic, cflags, ccx);
+    return IsBranchGoingToExecute(mInstr.info.mnemonic, eflags, ccx);
 }
 
-bool Zydis::IsBranchGoingToExecute(ZydisMnemonic id, size_t cflags, size_t ccx)
+bool Zydis::IsBranchGoingToExecute(ZydisMnemonic id, uint32_t eflags, uint64_t ccx)
 {
-    auto bCF = (cflags & (1 << 0)) != 0;
-    auto bPF = (cflags & (1 << 2)) != 0;
-    auto bZF = (cflags & (1 << 6)) != 0;
-    auto bSF = (cflags & (1 << 7)) != 0;
-    auto bOF = (cflags & (1 << 11)) != 0;
+    auto bCF = (eflags & (1 << 0)) != 0;
+    auto bPF = (eflags & (1 << 2)) != 0;
+    auto bZF = (eflags & (1 << 6)) != 0;
+    auto bSF = (eflags & (1 << 7)) != 0;
+    auto bOF = (eflags & (1 << 11)) != 0;
     switch(id)
     {
     case ZYDIS_MNEMONIC_CALL:
@@ -704,30 +762,30 @@ bool Zydis::IsBranchGoingToExecute(ZydisMnemonic id, size_t cflags, size_t ccx)
     case ZYDIS_MNEMONIC_JS: //jump short if sign
         return bSF;
     case ZYDIS_MNEMONIC_LOOP: //decrement count; jump short if ecx!=0
-        return ccx != 0;
+        return ccx != 1;
     case ZYDIS_MNEMONIC_LOOPE: //decrement count; jump short if ecx!=0 and zf=1
-        return ccx != 0 && bZF;
+        return ccx != 1 && bZF;
     case ZYDIS_MNEMONIC_LOOPNE: //decrement count; jump short if ecx!=0 and zf=0
-        return ccx != 0 && !bZF;
+        return ccx != 1 && !bZF;
     default:
         return false;
     }
 }
 
-bool Zydis::IsConditionalGoingToExecute(size_t cflags, size_t ccx) const
+bool Zydis::IsConditionalGoingToExecute(uint32_t eflags, uint64_t ccx) const
 {
     if(!Success())
         return false;
-    return IsConditionalGoingToExecute(mInstr.mnemonic, cflags, ccx);
+    return IsConditionalGoingToExecute(mInstr.info.mnemonic, eflags, ccx);
 }
 
-bool Zydis::IsConditionalGoingToExecute(ZydisMnemonic id, size_t cflags, size_t ccx)
+bool Zydis::IsConditionalGoingToExecute(ZydisMnemonic id, uint32_t eflags, uint64_t ccx)
 {
-    auto bCF = (cflags & (1 << 0)) != 0;
-    auto bPF = (cflags & (1 << 2)) != 0;
-    auto bZF = (cflags & (1 << 6)) != 0;
-    auto bSF = (cflags & (1 << 7)) != 0;
-    auto bOF = (cflags & (1 << 11)) != 0;
+    auto bCF = (eflags & (1 << 0)) != 0;
+    auto bPF = (eflags & (1 << 2)) != 0;
+    auto bZF = (eflags & (1 << 6)) != 0;
+    auto bSF = (eflags & (1 << 7)) != 0;
+    auto bOF = (eflags & (1 << 11)) != 0;
     switch(id)
     {
     case ZYDIS_MNEMONIC_CMOVNBE: //conditional move - above/not below nor equal
@@ -821,7 +879,7 @@ void Zydis::RegInfo(uint8_t regs[ZYDIS_REGISTER_MAX_VALUE + 1]) const
     if(!Success() || IsNop())
         return;
 
-    for(int i = 0; i < mInstr.operandCount; ++i)
+    for(int i = 0; i < mInstr.info.operand_count; ++i)
     {
         const auto & op = mInstr.operands[i];
 
@@ -829,10 +887,22 @@ void Zydis::RegInfo(uint8_t regs[ZYDIS_REGISTER_MAX_VALUE + 1]) const
         {
         case ZYDIS_OPERAND_TYPE_REGISTER:
         {
-            if(op.action & ZYDIS_OPERAND_ACTION_MASK_READ)
+            switch(op.actions)
+            {
+            case ZYDIS_OPERAND_ACTION_READ:
+            case ZYDIS_OPERAND_ACTION_CONDREAD:
                 regs[op.reg.value] |= RAIRead;
-            if(op.action & ZYDIS_OPERAND_ACTION_MASK_WRITE)
+                break;
+            case ZYDIS_OPERAND_ACTION_WRITE:
+            case ZYDIS_OPERAND_ACTION_CONDWRITE:
                 regs[op.reg.value] |= RAIWrite;
+                break;
+            case ZYDIS_OPERAND_ACTION_READWRITE:
+            case ZYDIS_OPERAND_ACTION_READ_CONDWRITE:
+            case ZYDIS_OPERAND_ACTION_CONDREAD_WRITE:
+                regs[op.reg.value] |= RAIRead | RAIWrite;
+                break;
+            }
             regs[op.reg.value] |= op.visibility == ZYDIS_OPERAND_VISIBILITY_HIDDEN ?
                                   RAIImplicit : RAIExplicit;
         }
@@ -854,7 +924,37 @@ void Zydis::RegInfo(uint8_t regs[ZYDIS_REGISTER_MAX_VALUE + 1]) const
     }
 }
 
-const char* Zydis::FlagName(ZydisCPUFlag flag) const
+void Zydis::FlagInfo(uint8_t info[32]) const
+{
+    auto instr = GetInstr();
+    if(instr == nullptr)
+    {
+        memset(info, 0, 32);
+        return;
+    }
+
+    for(uint8_t i = 0; i < 32; i++)
+    {
+        auto flag = 1u << i;
+        uint8_t rai = Zydis::RAINone;
+        if(FlagName(flag) != nullptr)
+        {
+            const auto & flags = *instr->info.cpu_flags;
+            if((flags.tested & flag) == flag)
+            {
+                rai |= Zydis::RAIRead;
+            }
+            auto writeMask = flags.modified | flags.set_0 | flags.set_1 | flags.undefined;
+            if((writeMask & flag) == flag)
+            {
+                rai |= Zydis::RAIWrite;
+            }
+        }
+        info[i] = rai;
+    }
+}
+
+const char* Zydis::FlagName(uint32_t flag) const
 {
     switch(flag)
     {
@@ -892,15 +992,27 @@ const char* Zydis::FlagName(ZydisCPUFlag flag) const
         return "VIP";
     case ZYDIS_CPUFLAG_ID:
         return "ID";
-    case ZYDIS_CPUFLAG_C0:
-        return "C0";
-    case ZYDIS_CPUFLAG_C1:
-        return "C1";
-    case ZYDIS_CPUFLAG_C2:
-        return "C2";
-    case ZYDIS_CPUFLAG_C3:
-        return "C3";
     default:
         return nullptr;
+    }
+}
+
+void Zydis::BytesGroup(uint8_t* prefixSize, uint8_t* opcodeSize, uint8_t* group1Size, uint8_t* group2Size, uint8_t* group3Size) const
+{
+    if(Success())
+    {
+        *prefixSize = mInstr.info.raw.prefix_count;
+        *group1Size = mInstr.info.raw.disp.size / 8;
+        *group2Size = mInstr.info.raw.imm[0].size / 8;
+        *group3Size = mInstr.info.raw.imm[1].size / 8;
+        *opcodeSize = mInstr.info.length - *prefixSize - *group1Size - *group2Size - *group3Size;
+    }
+    else
+    {
+        *prefixSize = 0;
+        *opcodeSize = mInstr.info.length;
+        *group1Size = 0;
+        *group2Size = 0;
+        *group3Size = 0;
     }
 }

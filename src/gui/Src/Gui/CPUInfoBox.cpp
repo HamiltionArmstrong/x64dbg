@@ -3,8 +3,20 @@
 #include "WordEditDialog.h"
 #include "XrefBrowseDialog.h"
 #include "Bridge.h"
+#include "QZydis.h"
 
-CPUInfoBox::CPUInfoBox(StdTable* parent) : StdTable(parent)
+static QString getValueText(duint value)
+{
+    QString valText = DbgMemIsValidReadPtr(value) ? ToPtrString(value) : ToHexString(value);
+    QString valTextSym = getSymbolicNameStr(value);
+    if(!valTextSym.contains(valText))
+        return QString("%1 %2").arg(valText, valTextSym);
+    return valTextSym;
+}
+
+CPUInfoBox::CPUInfoBox(Architecture* architecture, QWidget* parent)
+    : StdTable(parent),
+      mArchitecture(architecture)
 {
     setWindowTitle("InfoBox");
     enableMultiSelection(false);
@@ -17,7 +29,6 @@ CPUInfoBox::CPUInfoBox(StdTable* parent) : StdTable(parent)
     setCellContent(3, 0, "");
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    horizontalScrollBar()->setStyleSheet(ConfigHScrollBarStyle());
 
     int height = getHeight();
     setMinimumHeight(height);
@@ -26,12 +37,20 @@ CPUInfoBox::CPUInfoBox(StdTable* parent) : StdTable(parent)
     connect(Bridge::getBridge(), SIGNAL(addInfoLine(QString)), this, SLOT(addInfoLine(QString)));
     connect(this, SIGNAL(contextMenuSignal(QPoint)), this, SLOT(contextMenuSlot(QPoint)));
     connect(this, SIGNAL(doubleClickedSignal()), this, SLOT(doubleClickedSlot()));
-    curAddr = 0;
+    mCurAddr = 0;
 
     // Deselect any row (visual reasons only)
     setSingleSelection(-1);
 
+    int maxModuleSize = (int)ConfigUint("Disassembler", "MaxModuleSize");
+    mDisasm = new QZydis(maxModuleSize, architecture);
+
     setupContextMenu();
+}
+
+CPUInfoBox::~CPUInfoBox()
+{
+    delete mDisasm;
 }
 
 void CPUInfoBox::setupContextMenu()
@@ -39,6 +58,8 @@ void CPUInfoBox::setupContextMenu()
     mCopyAddressAction = makeAction(tr("Address"), SLOT(copyAddress()));
     mCopyRvaAction = makeAction(tr("RVA"), SLOT(copyRva()));
     mCopyOffsetAction = makeAction(tr("File Offset"), SLOT(copyOffset()));
+    mCopyLineAction = makeAction(tr("Copy Line"), SLOT(copyLineSlot()));
+    setupShortcuts();
 }
 
 int CPUInfoBox::getHeight()
@@ -81,11 +102,78 @@ void CPUInfoBox::clear()
     setInfoLine(3, "");
 }
 
-void CPUInfoBox::disasmSelectionChanged(dsint parVA)
+QString CPUInfoBox::formatSSEOperand(const QByteArray & data, unsigned char vectorType)
 {
-    curAddr = parVA;
-    curRva = -1;
-    curOffset = -1;
+    QString hex;
+    bool isXMMdecoded = false;
+    switch(vectorType)
+    {
+    case Zydis::VETFloat32:
+        if(data.size() == 64)
+        {
+            hex = composeRegTextZMM(data.constData(), 1);
+            isXMMdecoded = true;
+        }
+        else if(data.size() == 32)
+        {
+            hex = composeRegTextYMM(data.constData(), 1);
+            isXMMdecoded = true;
+        }
+        else if(data.size() == 16)
+        {
+            hex = composeRegTextXMM(data.constData(), 1);
+            isXMMdecoded = true;
+        }
+        else if(data.size() == 4)
+        {
+            hex = ToFloatString(data.constData());
+            isXMMdecoded = true;
+        }
+        break;
+    case Zydis::VETFloat64:
+        if(data.size() == 64)
+        {
+            hex = composeRegTextZMM(data.constData(), 2);
+            isXMMdecoded = true;
+        }
+        else if(data.size() == 32)
+        {
+            hex = composeRegTextYMM(data.constData(), 2);
+            isXMMdecoded = true;
+        }
+        else if(data.size() == 16)
+        {
+            hex = composeRegTextXMM(data.constData(), 2);
+            isXMMdecoded = true;
+        }
+        else if(data.size() == 8)
+        {
+            hex = ToDoubleString(data.constData());
+            isXMMdecoded = true;
+        }
+        break;
+    default:
+        isXMMdecoded = false;
+        break;
+    }
+    if(!isXMMdecoded)
+    {
+        hex.reserve(data.size() * 3);
+        for(int k = 0; k < data.size(); k++)
+        {
+            if(k)
+                hex.append(' ');
+            hex.append(ToByteString(data[k]));
+        }
+    }
+    return hex;
+}
+
+void CPUInfoBox::disasmSelectionChanged(duint parVA)
+{
+    mCurAddr = parVA;
+    mCurRva = -1;
+    mCurOffset = -1;
 
     if(!DbgIsDebugging() || !DbgMemIsValidReadPtr(parVA))
         return;
@@ -96,15 +184,18 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
     setCellContent(1, 0, "");
     setCellContent(2, 0, "");
 
-    DISASM_INSTR instr;
-    memset(&instr, 0, sizeof(instr));
+    Instruction_t inst;
+    unsigned char instructiondata[MAX_DISASM_BUFFER];
+    DbgMemRead(parVA, &instructiondata, MAX_DISASM_BUFFER);
+    inst = mDisasm->DisassembleAt(instructiondata, MAX_DISASM_BUFFER, 0, parVA);
+    DISASM_INSTR instr; //Fix me: these disasm methods are so messy
     DbgDisasmAt(parVA, &instr);
     BASIC_INSTRUCTION_INFO basicinfo;
-    memset(&basicinfo, 0, sizeof(basicinfo));
     DbgDisasmFastAt(parVA, &basicinfo);
 
     int start = 0;
-    if(basicinfo.branch && !basicinfo.call && (!ConfigBool("Disassembler", "OnlyCipAutoComments") || parVA == DbgValFromString("cip"))) //jump
+    bool commentThis = !ConfigBool("Disassembler", "OnlyCipAutoComments") || parVA == DbgValFromString("cip");
+    if(inst.branchType == Instruction_t::Conditional && commentThis) //jump
     {
         bool taken = DbgIsJumpGoingToExecute(parVA);
         if(taken)
@@ -118,7 +209,7 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
 
     for(int i = 0, j = start; i < instr.argcount && j < 2; i++)
     {
-        DISASM_ARG arg = instr.arg[i];
+        const DISASM_ARG & arg = instr.arg[i];
         QString argMnemonic = QString(arg.mnemonic);
         if(bUpper)
             argMnemonic = argMnemonic.toUpper();
@@ -126,12 +217,7 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
         {
             bool ok;
             argMnemonic.toULongLong(&ok, 16);
-            QString valText = DbgMemIsValidReadPtr(arg.value) ? ToPtrString(arg.value) : ToHexString(arg.value);
-            auto valTextSym = getSymbolicNameStr(arg.value);
-            if(!valTextSym.contains(valText))
-                valText = QString("%1 %2").arg(valText, valTextSym);
-            else
-                valText = valTextSym;
+            QString valText = getValueText(arg.value);
             argMnemonic = !ok ? QString("%1]=[%2").arg(argMnemonic).arg(valText) : valText;
             QString sizeName = "";
             bool knownsize = true;
@@ -146,8 +232,22 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
             case size_dword:
                 sizeName = "dword ptr ";
                 break;
+#ifdef _WIN64
             case size_qword:
                 sizeName = "qword ptr ";
+                break;
+#endif //_WIN64
+            case size_xmmword:
+                knownsize = false;
+                sizeName = "xmmword ptr ";
+                break;
+            case size_ymmword:
+                knownsize = false;
+                sizeName = "ymmword ptr ";
+                break;
+            case size_zmmword:
+                knownsize = false;
+                sizeName = "zmmword ptr ";
                 break;
             default:
                 knownsize = false;
@@ -173,7 +273,8 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
                 default:
                     return "";
                 }
-            }(arg.segment);
+            }
+            (arg.segment);
 
             if(bUpper)
                 sizeName = sizeName.toUpper();
@@ -182,28 +283,19 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
             {
                 setInfoLine(j, sizeName + "[" + argMnemonic + "]=???");
             }
-            else if(knownsize)
+            else if(knownsize && inst.vectorElementType[i] == Zydis::VETDefault) // MOVSD/MOVSS instruction
             {
-                QString addrText = getSymbolicNameStr(arg.memvalue);
+                QString addrText = getValueText(arg.memvalue);
                 setInfoLine(j, sizeName + "[" + argMnemonic + "]=" + addrText);
             }
             else
             {
-                //TODO: properly support XMM constants
-                QVector<unsigned char> data;
+                QByteArray data;
                 data.resize(basicinfo.memory.size);
                 memset(data.data(), 0, data.size());
                 if(DbgMemRead(arg.value, data.data(), data.size()))
                 {
-                    QString hex;
-                    hex.reserve(data.size() * 3);
-                    for(int k = 0; k < data.size(); k++)
-                    {
-                        if(k)
-                            hex.append(' ');
-                        hex.append(ToByteString(data[k]));
-                    }
-                    setInfoLine(j, sizeName + "[" + argMnemonic + "]=" + hex);
+                    setInfoLine(j, sizeName + "[" + argMnemonic + "]=" + formatSSEOperand(data, inst.vectorElementType[i]));
                 }
                 else
                 {
@@ -215,25 +307,180 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
         }
         else
         {
-            QString valText = DbgMemIsValidReadPtr(arg.value) ? ToPtrString(arg.value) : ToHexString(arg.value);
-            auto symbolicName = getSymbolicNameStr(arg.value);
-            if(!symbolicName.contains(valText))
-                valText = QString("%1 (%2)").arg(symbolicName, valText);
-            else
-                valText = symbolicName;
+            QString valText = getValueText(arg.value);
             QString mnemonic(arg.mnemonic);
             bool ok;
             mnemonic.toULongLong(&ok, 16);
             if(ok) //skip certain numbers
             {
-                if(ToHexString(arg.value) == symbolicName)
+                if(ToHexString(arg.value) == valText)
                     continue;
-                setInfoLine(j, symbolicName);
+                setInfoLine(j, valText);
             }
-            else if(!mnemonic.startsWith("xmm") && //TODO: properly handle display of these registers
+            else if(!mnemonic.startsWith("xmm") &&
                     !mnemonic.startsWith("ymm") &&
+                    !mnemonic.startsWith("zmm") && //TODO: properly handle display of AVX-512 registers
+                    !mnemonic.startsWith("k") && //TODO: properly handle display of AVX-512 registers
                     !mnemonic.startsWith("st"))
             {
+                setInfoLine(j, mnemonic + "=" + valText);
+                j++;
+            }
+            else if(mnemonic.startsWith("xmm") || mnemonic.startsWith("ymm")  || mnemonic.startsWith("zmm") || mnemonic.startsWith("st"))
+            {
+                REGDUMP_AVX512 registers;
+                DbgGetRegDumpEx(&registers, sizeof(registers));
+                auto TOP = (registers.regcontext.x87fpu.StatusWord & 0x3800) >> 11;
+                if(mnemonic == "xmm0")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[0].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm1")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[1].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm2")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[2].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm3")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[3].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm4")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[4].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm5")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[5].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm6")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[6].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm7")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[7].Low.Low, 16), inst.vectorElementType[i]);
+#ifdef _WIN64
+                else if(mnemonic == "xmm8")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[8].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm9")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[9].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm10")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[10].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm11")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[11].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm12")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[12].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm13")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[13].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm14")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[14].Low.Low, 16), inst.vectorElementType[i]);
+                else if(mnemonic == "xmm15")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[15].Low.Low, 16), inst.vectorElementType[i]);
+#endif //_WIN64
+                else if(mnemonic == "ymm0")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[0].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm1")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[1].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm2")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[2].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm3")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[3].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm4")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[4].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm5")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[5].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm6")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[6].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm7")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[7].Low, 32), inst.vectorElementType[i]);
+#ifdef _WIN64
+                else if(mnemonic == "ymm8")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[8].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm9")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[9].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm10")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[10].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm11")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[11].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm12")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[12].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm13")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[13].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm14")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[14].Low, 32), inst.vectorElementType[i]);
+                else if(mnemonic == "ymm15")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[15].Low, 32), inst.vectorElementType[i]);
+#endif //_WIN64
+                else if(mnemonic == "st0")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[(TOP & 7) * 10]);
+                else if(mnemonic == "st1")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 1) & 7) * 10]);
+                else if(mnemonic == "st2")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 2) & 7) * 10]);
+                else if(mnemonic == "st3")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 3) & 7) * 10]);
+                else if(mnemonic == "st4")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 4) & 7) * 10]);
+                else if(mnemonic == "st5")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 5) & 7) * 10]);
+                else if(mnemonic == "st6")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 6) & 7) * 10]);
+                else if(mnemonic == "st7")
+                    valText = ToLongDoubleString(&registers.regcontext.RegisterArea[((TOP + 7) & 7) * 10]);
+                else if(mnemonic == "zmm0")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[0], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm1")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[1], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm2")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[2], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm3")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[3], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm4")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[4], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm5")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[5], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm6")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[6], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm7")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[7], 64), inst.vectorElementType[i]);
+#ifdef _WIN64
+                else if(mnemonic == "zmm8")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[8], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm9")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[9], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm10")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[10], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm11")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[11], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm12")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[12], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm13")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[13], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm14")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[14], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm15")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[15], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm16")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[16], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm17")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[17], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm18")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[18], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm19")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[19], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm20")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[20], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm21")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[21], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm22")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[22], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm23")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[23], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm24")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[24], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm25")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[25], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm26")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[26], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm27")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[27], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm28")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[28], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm29")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[29], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm30")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[30], 64), inst.vectorElementType[i]);
+                else if(mnemonic == "zmm31")
+                    valText = formatSSEOperand(QByteArray((const char*)&registers.regcontext.ZmmRegisters[31], 64), inst.vectorElementType[i]);
+#endif //_WIN64
                 setInfoLine(j, mnemonic + "=" + valText);
                 j++;
             }
@@ -257,7 +504,10 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
 
         std::sort(data.begin(), data.end(), [](const XREF_RECORD * A, const XREF_RECORD * B)
         {
-            return ((A->type < B->type) || (A->addr < B->addr));
+            if(A->type != B->type)
+                return (A->type < B->type);
+
+            return (A->addr < B->addr);
         });
 
         int t = XREF_NONE;
@@ -331,13 +581,13 @@ void CPUInfoBox::disasmSelectionChanged(dsint parVA)
         info += " " + QString(mod);
 
         // Module RVA
-        curRva = parVA - modbase;
+        mCurRva = parVA - modbase;
         if(modbase)
-            info += QString(":$%1").arg(ToHexString(curRva));
+            info += QString(":$%1").arg(ToHexString(mCurRva));
 
         // File offset
-        curOffset = DbgFunctions()->VaToFileOffset(parVA);
-        info += QString(" #%1").arg(ToHexString(curOffset));
+        mCurOffset = DbgFunctions()->VaToFileOffset(parVA);
+        info += QString(" #%1").arg(ToHexString(mCurOffset));
     }
 
     // Function/label name
@@ -375,9 +625,9 @@ void CPUInfoBox::followActionSlot()
 {
     QAction* action = qobject_cast<QAction*>(sender());
     if(action && action->objectName().startsWith("DUMP|"))
-        DbgCmdExec(QString("dump \"%1\"").arg(action->objectName().mid(5)).toUtf8().constData());
+        DbgCmdExec(QString("dump \"%1\"").arg(action->objectName().mid(5)));
     else if(action && action->objectName().startsWith("WATCH|"))
-        DbgCmdExec(QString("AddWatch \"[%1]\"").arg(action->objectName().mid(6)).toUtf8().constData());
+        DbgCmdExec(QString("AddWatch \"[%1]\"").arg(action->objectName().mid(6)));
 }
 
 void CPUInfoBox::modifySlot()
@@ -387,13 +637,13 @@ void CPUInfoBox::modifySlot()
     {
         duint addrVal = 0;
         DbgFunctions()->ValFromString(action->objectName().toUtf8().constData(), &addrVal);
-        WordEditDialog wEditDialog(this);
+        WordEditDialog editDialog(this);
         dsint value = 0;
         DbgMemRead(addrVal, &value, sizeof(dsint));
-        wEditDialog.setup(tr("Modify Value"), value, sizeof(dsint));
-        if(wEditDialog.exec() != QDialog::Accepted)
+        editDialog.setup(tr("Modify Value"), value, sizeof(dsint));
+        if(editDialog.exec() != QDialog::Accepted)
             return;
-        value = wEditDialog.getVal();
+        value = editDialog.getVal();
         DbgMemWrite(addrVal, &value, sizeof(dsint));
         GuiUpdateAllViews();
     }
@@ -405,7 +655,10 @@ void CPUInfoBox::findXReferencesSlot()
         return;
     if(!mXrefDlg)
         mXrefDlg = new XrefBrowseDialog(this);
-    mXrefDlg->setup(curAddr);
+    mXrefDlg->setup(mCurAddr, [](duint address)
+    {
+        DbgCmdExec(QString("disasm %1").arg(ToPtrString(address)));
+    });
     mXrefDlg->showNormal();
 }
 
@@ -420,13 +673,13 @@ void CPUInfoBox::addModifyValueMenuItem(QMenu* menu, QString name, duint value)
     connect(newAction, SIGNAL(triggered()), this, SLOT(modifySlot()));
 }
 
-void CPUInfoBox::setupModifyValueMenu(QMenu* menu, duint wVA)
+void CPUInfoBox::setupModifyValueMenu(QMenu* menu, duint va)
 {
-    menu->setIcon(DIcon("modify.png"));
+    menu->setIcon(DIcon("modify"));
 
     //add follow actions
     DISASM_INSTR instr;
-    DbgDisasmAt(wVA, &instr);
+    DbgDisasmAt(va, &instr);
 
     for(int i = 0; i < instr.argcount; i++)
     {
@@ -480,17 +733,17 @@ void CPUInfoBox::addFollowMenuItem(QMenu* menu, QString name, duint value)
 /**
  * @brief CPUInfoBox::setupFollowMenu Set up a follow menu.
  * @param menu The menu to create
- * @param wVA The selected VA
+ * @param va The selected VA
  */
-void CPUInfoBox::setupFollowMenu(QMenu* menu, duint wVA)
+void CPUInfoBox::setupFollowMenu(QMenu* menu, duint va)
 {
-    menu->setIcon(DIcon("dump.png"));
+    menu->setIcon(DIcon("dump"));
     //most basic follow action
-    addFollowMenuItem(menu, tr("&Selected Address"), wVA);
+    addFollowMenuItem(menu, tr("&Selected Address"), va);
 
     //add follow actions
     DISASM_INSTR instr;
-    DbgDisasmAt(wVA, &instr);
+    DbgDisasmAt(va, &instr);
 
     for(int i = 0; i < instr.argcount; i++)
     {
@@ -542,19 +795,19 @@ void CPUInfoBox::addWatchMenuItem(QMenu* menu, QString name, duint value)
 }
 
 /**
- * @brief CPUInfoBox::setupFollowMenu Set up a follow menu.
+ * @brief CPUInfoBox::setupWatchMenu Set up a watch menu.
  * @param menu The menu to create
- * @param wVA The selected VA
+ * @param va The selected VA
  */
-void CPUInfoBox::setupWatchMenu(QMenu* menu, duint wVA)
+void CPUInfoBox::setupWatchMenu(QMenu* menu, duint va)
 {
-    menu->setIcon(DIcon("animal-dog.png"));
+    menu->setIcon(DIcon("animal-dog"));
     //most basic follow action
-    addWatchMenuItem(menu, tr("&Selected Address"), wVA);
+    addWatchMenuItem(menu, tr("&Selected Address"), va);
 
     //add follow actions
     DISASM_INSTR instr;
-    DbgDisasmAt(wVA, &instr);
+    DbgDisasmAt(va, &instr);
 
     for(int i = 0; i < instr.argcount; i++)
     {
@@ -588,7 +841,7 @@ void CPUInfoBox::setupWatchMenu(QMenu* menu, duint wVA)
     }
 }
 
-int CPUInfoBox::followInDump(dsint wVA)
+int CPUInfoBox::followInDump(duint va)
 {
     // Copy pasta from setupFollowMenu for now
     int tableOffset = getInitialSelection();
@@ -601,16 +854,16 @@ int CPUInfoBox::followInDump(dsint wVA)
     // Last line of infoBox => Current Address(EIP) in disassembly
     if(tableOffset == 2)
     {
-        DbgCmdExec(QString("dump %1").arg(ToPtrString(wVA)).toUtf8().constData());
+        DbgCmdExec(QString("dump %1").arg(ToPtrString(va)));
         return 0;
     }
 
     DISASM_INSTR instr;
-    DbgDisasmAt(wVA, &instr);
+    DbgDisasmAt(va, &instr);
 
     if(instr.type == instr_branch && cellContent.contains("Jump"))
     {
-        DbgCmdExec(QString("dump %1").arg(ToPtrString(instr.arg[0].value)).toUtf8().constData());
+        DbgCmdExec(QString("dump %1").arg(ToPtrString(instr.arg[0].value)));
         return 0;
     }
 
@@ -624,7 +877,7 @@ int CPUInfoBox::followInDump(dsint wVA)
             {
                 if(cellContent.contains(arg.mnemonic))
                 {
-                    DbgCmdExec(QString("dump %1").arg(ToPtrString(arg.value)).toUtf8().constData());
+                    DbgCmdExec(QString("dump %1").arg(ToPtrString(arg.value)));
                     return 0;
                 }
             }
@@ -635,53 +888,59 @@ int CPUInfoBox::followInDump(dsint wVA)
 
 void CPUInfoBox::contextMenuSlot(QPoint pos)
 {
-    QMenu wMenu(this); //create context menu
-    QMenu wFollowMenu(tr("&Follow in Dump"), this);
-    setupFollowMenu(&wFollowMenu, curAddr);
-    wMenu.addMenu(&wFollowMenu);
-    QMenu wModifyValueMenu(tr("&Modify Value"), this);
-    setupModifyValueMenu(&wModifyValueMenu, curAddr);
-    if(!wModifyValueMenu.isEmpty())
-        wMenu.addMenu(&wModifyValueMenu);
-    QMenu wWatchMenu(tr("&Watch"), this);
-    setupWatchMenu(&wWatchMenu, curAddr);
-    wMenu.addMenu(&wWatchMenu);
+    QMenu menu(this); //create context menu
+    QMenu followMenu(tr("&Follow in Dump"), this);
+    setupFollowMenu(&followMenu, mCurAddr);
+    menu.addMenu(&followMenu);
+    QMenu modifyValueMenu(tr("&Modify Value"), this);
+    setupModifyValueMenu(&modifyValueMenu, mCurAddr);
+    if(!modifyValueMenu.isEmpty())
+        menu.addMenu(&modifyValueMenu);
+    QMenu watchMenu(tr("&Watch"), this);
+    setupWatchMenu(&watchMenu, mCurAddr);
+    menu.addMenu(&watchMenu);
     if(!getInfoLine(2).isEmpty())
-        wMenu.addAction(makeAction(DIcon("xrefs.png"), tr("&Show References"), SLOT(findXReferencesSlot())));
-    QMenu wCopyMenu(tr("&Copy"), this);
-    setupCopyMenu(&wCopyMenu);
+        menu.addAction(makeAction(DIcon("xrefs"), tr("&Show References"), SLOT(findXReferencesSlot())));
+    QMenu copyMenu(tr("&Copy"), this);
+    setupCopyMenu(&copyMenu);
     if(DbgIsDebugging())
     {
-        wCopyMenu.addAction(mCopyAddressAction);
-        if(curRva != -1)
-            wCopyMenu.addAction(mCopyRvaAction);
-        if(curOffset != -1)
-            wCopyMenu.addAction(mCopyOffsetAction);
+        copyMenu.addAction(mCopyAddressAction);
+        if(mCurRva != -1)
+            copyMenu.addAction(mCopyRvaAction);
+        if(mCurOffset != -1)
+            copyMenu.addAction(mCopyOffsetAction);
     }
-    if(wCopyMenu.actions().length())
+    if(copyMenu.actions().length())
     {
-        wMenu.addSeparator();
-        wMenu.addMenu(&wCopyMenu);
+        menu.addSeparator();
+        menu.addMenu(&copyMenu);
     }
-    wMenu.exec(mapToGlobal(pos)); //execute context menu
+    menu.exec(mapToGlobal(pos)); //execute context menu
 }
 
 void CPUInfoBox::copyAddress()
 {
-    Bridge::CopyToClipboard(ToPtrString(curAddr));
+    Bridge::CopyToClipboard(ToPtrString(mCurAddr));
 }
 
 void CPUInfoBox::copyRva()
 {
-    Bridge::CopyToClipboard(ToHexString(curRva));
+    Bridge::CopyToClipboard(ToHexString(mCurRva));
 }
 
 void CPUInfoBox::copyOffset()
 {
-    Bridge::CopyToClipboard(ToHexString(curOffset));
+    Bridge::CopyToClipboard(ToHexString(mCurOffset));
 }
 
 void CPUInfoBox::doubleClickedSlot()
 {
-    followInDump(curAddr);
+    followInDump(mCurAddr);
+}
+
+void CPUInfoBox::setupShortcuts()
+{
+    mCopyLineAction->setShortcut(ConfigShortcut("ActionCopyLine"));
+    addAction(mCopyLineAction);
 }

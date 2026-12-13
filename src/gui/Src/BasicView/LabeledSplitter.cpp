@@ -4,7 +4,9 @@
 #include <QpaintEvent>
 #include <QMenu>
 #include <QDesktopWidget>
-#include "bridge.h"
+#include <QApplication>
+#include "Bridge.h"
+#include "Configuration.h"
 
 //LabeledSplitterHandle class
 LabeledSplitterHandle::LabeledSplitterHandle(Qt::Orientation o, LabeledSplitter* parent) : QSplitterHandle(o, parent)
@@ -276,11 +278,11 @@ void LabeledSplitter::loadFromConfig(const QString & configName)
         size_t sizeofState = strlen(state);
         if(sizeofState > 0)
             this->restoreState(QByteArray::fromBase64(QByteArray(state, int(sizeofState))));
-        connect(Bridge::getBridge(), SIGNAL(close()), this, SLOT(closeSlot()));
+        connect(Bridge::getBridge(), SIGNAL(close()), this, SLOT(shutdownSlot()));
     }
 }
 
-void LabeledSplitter::closeSlot()
+void LabeledSplitter::shutdownSlot()
 {
     if(Config()->getBool("Gui", "SaveColumnOrder"))
         BridgeSettingSet("Gui", mConfigName.toUtf8().constData(), this->saveState().toBase64().data());

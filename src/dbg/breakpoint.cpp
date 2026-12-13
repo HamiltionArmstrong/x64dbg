@@ -14,16 +14,67 @@
 #include <algorithm>
 
 typedef std::pair<BP_TYPE, duint> BreakpointKey;
-std::map<BreakpointKey, BREAKPOINT> breakpoints;
+static std::map<BreakpointKey, BREAKPOINT> breakpoints;
 
-static void setBpActive(BREAKPOINT & bp)
+struct BreakpointLogFile
 {
-    if(bp.type == BPHARDWARE) //TODO: properly implement this (check debug registers)
+    int refCount = 0;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    bool needsFlush = false;
+};
+
+static std::unordered_map<std::string,
+       BreakpointLogFile,
+       StringUtils::CaseInsensitiveHash,
+       StringUtils::CaseInsensitiveEqual> breakpointLogFiles;
+bool bTruncateBreakpointLogs = false;
+
+static void setBpActive(BREAKPOINT & bp, duint addrAdjust = 0)
+{
+    // DLL/Exception breakpoints are always enabled
+    if(bp.type == BPDLL || bp.type == BPEXCEPTION)
+    {
         bp.active = true;
-    else if(bp.type == BPDLL || bp.type == BPEXCEPTION)
-        bp.active = true;
-    else
+        return;
+    }
+
+    // Breakpoints without modules need a valid address
+    if(bp.module.empty())
+    {
         bp.active = MemIsValidReadPtr(bp.addr);
+        return;
+    }
+    else
+    {
+        auto modLoaded = ModBaseFromName(bp.module.c_str()) != 0;
+        if(bp.type == BPHARDWARE)
+            bp.active = modLoaded;
+        else
+            bp.active = modLoaded && MemIsValidReadPtr(bp.addr + addrAdjust);
+    }
+}
+
+static BREAKPOINT* findMemoryBreakpoint(duint Address)
+{
+    auto it = breakpoints.upper_bound(BreakpointKey(BPMEMORY, ModHashFromAddr(Address)));
+    if(it == breakpoints.begin())
+        return nullptr;
+
+    // upper_bound always returns an iterator greater than the given key
+    --it;
+
+    if(it->first.first == BPMEMORY)
+    {
+        auto & bp = it->second;
+
+        duint bpStart = ModBaseFromAddr(Address) + bp.addr; // Breakpoints that are put outside modules (heap, stack, etc), use the actual address and not RVA
+        duint bpEnd = bpStart + bp.memsize;
+
+        if(Address >= bpStart && Address < bpEnd)
+            return &bp;
+    }
+
+    return nullptr;
 }
 
 BREAKPOINT* BpInfoFromAddr(BP_TYPE Type, duint Address)
@@ -31,6 +82,10 @@ BREAKPOINT* BpInfoFromAddr(BP_TYPE Type, duint Address)
     //
     // NOTE: THIS DOES _NOT_ USE LOCKS
     //
+
+    if(Type == BPMEMORY)
+        return findMemoryBreakpoint(Address);
+
     std::map<BreakpointKey, BREAKPOINT>::iterator found;
     if(Type != BPDLL && Type != BPEXCEPTION)
         found = breakpoints.find(BreakpointKey(Type, ModHashFromAddr(Address)));
@@ -57,8 +112,8 @@ int BpGetList(std::vector<BREAKPOINT>* List)
         {
             BREAKPOINT currentBp = i.second;
             if(currentBp.type != BPDLL && currentBp.type != BPEXCEPTION)
-                currentBp.addr += ModBaseFromName(currentBp.mod);
-            setBpActive(currentBp);
+                currentBp.addr += ModBaseFromName(currentBp.module.c_str());
+            setBpActive(currentBp); // address adjusted
 
             List->push_back(currentBp);
         }
@@ -75,8 +130,12 @@ bool BpNew(duint Address, bool Enable, bool Singleshot, short OldBytes, BP_TYPE 
 {
     ASSERT_DEBUGGING("Export call");
 
+    // Use BpNewDll for DLL breakpoints
+    if(Type == BPDLL)
+        __debugbreak();
+
     // Fail if the address is a bad memory region
-    if(Type != BPDLL && Type != BPEXCEPTION)
+    if(Type != BPEXCEPTION)
     {
         if(!MemIsValidReadPtr(Address))
             return false;
@@ -91,16 +150,17 @@ bool BpNew(duint Address, bool Enable, bool Singleshot, short OldBytes, BP_TYPE 
         Name = "";
 
     BREAKPOINT bp;
-    memset(&bp, 0, sizeof(BREAKPOINT));
 
-    if(Type != BPDLL && Type != BPEXCEPTION)
+    if(Type != BPEXCEPTION)
     {
-        ModNameFromAddr(Address, bp.mod, true);
+        char mod[MAX_MODULE_SIZE] = "";
+        ModNameFromAddr(Address, mod, true);
+        bp.module = mod;
     }
-    strncpy_s(bp.name, Name, _TRUNCATE);
+    bp.name = Name;
 
     bp.active = true;
-    if(Type != BPDLL && Type != BPEXCEPTION)
+    if(Type != BPEXCEPTION)
         bp.addr = Address - ModBaseFromAddr(Address);
     else
         bp.addr = Address;
@@ -114,13 +174,13 @@ bool BpNew(duint Address, bool Enable, bool Singleshot, short OldBytes, BP_TYPE 
     // Insert new entry to the global list
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
 
-    if(Type != BPDLL && Type != BPEXCEPTION)
+    if(Type != BPEXCEPTION)
     {
-        return breakpoints.insert(std::make_pair(BreakpointKey(Type, ModHashFromAddr(Address)), bp)).second;
+        return breakpoints.emplace(BreakpointKey(Type, ModHashFromAddr(Address)), bp).second;
     }
     else
     {
-        return breakpoints.insert(std::make_pair(BreakpointKey(Type, Address), bp)).second;
+        return breakpoints.emplace(BreakpointKey(Type, Address), bp).second;
     }
 }
 
@@ -131,9 +191,8 @@ bool BpNewDll(const char* module, bool Enable, bool Singleshot, DWORD TitanType,
         Name = "";
 
     BREAKPOINT bp;
-    memset(&bp, 0, sizeof(BREAKPOINT));
-    strcpy_s(bp.mod, module);
-    strcpy_s(bp.name, Name);
+    bp.module = module;
+    bp.name = Name;
     bp.active = true;
     bp.enabled = Enable;
     bp.singleshoot = Singleshot;
@@ -144,7 +203,7 @@ bool BpNewDll(const char* module, bool Enable, bool Singleshot, DWORD TitanType,
     // Insert new entry to the global list
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
 
-    return breakpoints.insert(std::make_pair(BreakpointKey(BPDLL, bp.addr), bp)).second;
+    return breakpoints.emplace(BreakpointKey(BPDLL, bp.addr), bp).second;
 }
 
 bool BpGet(duint Address, BP_TYPE Type, const char* Name, BREAKPOINT* Bp)
@@ -169,24 +228,83 @@ bool BpGet(duint Address, BP_TYPE Type, const char* Name, BREAKPOINT* Bp)
         *Bp = *bpInfo;
         if(bpInfo->type != BPDLL && bpInfo->type != BPEXCEPTION)
             Bp->addr += ModBaseFromAddr(Address);
-        setBpActive(*Bp);
+        setBpActive(*Bp); // address adjusted
         return true;
+    }
+
+    // If name in a special format "libwinpthread-1.dll":$7792, find the breakpoint even if the DLL might not be loaded yet.
+    const char* separatorPos;
+    separatorPos = strstr(Name, ":$"); //DLL file names cannot contain ":" char anyway, so ignoring the quotes is fine. The following part of RVA expression might contain ":$"?
+    if(separatorPos && Type != BPDLL && Type != BPEXCEPTION)
+    {
+        char* DLLName = _strdup(Name);
+        char* RVAPos = DLLName + (separatorPos - Name);
+        RVAPos[0] = RVAPos[1] = '\0';
+        RVAPos = RVAPos + 2; //Now 2 strings separated by NULs
+        duint Rva;
+        if(valfromstring(RVAPos, &Rva))
+        {
+            if(separatorPos != Name)   //Check if DLL name is surrounded by quotes. Don't be out of bounds!
+            {
+                if(DLLName[0] == '"' && RVAPos[-3] == '"')
+                {
+                    RVAPos[-3] = '\0';
+                    DLLName[0] = '\0';
+                }
+            }
+            if(DLLName[0] != '\0')
+            {
+                duint base = ModBaseFromName(DLLName); //Is the DLL actually loaded?
+                Rva += base ? base : ModHashFromName(DLLName);
+            }
+            else
+            {
+                duint base = ModBaseFromName(DLLName + 1);
+                Rva += base ? base : ModHashFromName(DLLName + 1);
+            }
+
+            free(DLLName);
+
+            // Perform a lookup by address only
+            BREAKPOINT* bpInfo = BpInfoFromAddr(Type, Rva);
+
+            if(!bpInfo)
+                return false;
+
+            // Succeed even if the user didn't request anything
+            if(!Bp)
+                return true;
+
+            *Bp = *bpInfo;
+            Bp->addr = Rva;
+            setBpActive(*Bp); // address is modhash
+            return true;
+        }
+        else
+        {
+            free(DLLName);
+        }
     }
 
     // Do a lookup by breakpoint name
     for(auto & i : breakpoints)
     {
-        // Do the names match?
-        if(_stricmp(Name, i.second.name) != 0)
-            continue;
+        // Breakpoint name match
+        if(_stricmp(Name, i.second.name.c_str()) != 0)
+            // Module name match in case of DLL Breakpoints
+            if(i.second.type != BPDLL || _stricmp(Name, i.second.module.c_str()) != 0)
+                continue;
 
         // Fill out the optional user buffer
         if(Bp)
         {
             *Bp = i.second;
-            if(i.second.type != BPDLL && i.second.type != BPEXCEPTION)
-                Bp->addr += ModBaseFromAddr(Address);
-            setBpActive(*Bp);
+            if(i.second.type != BPDLL && i.second.type != BPEXCEPTION && !i.second.module.empty())
+            {
+                duint base = ModBaseFromName(i.second.module.c_str());
+                Bp->addr += base ? base : ModHashFromName(i.second.module.c_str());
+            }
+            setBpActive(*Bp); // address adjusted
         }
 
         // Return true if the name was found at all
@@ -222,55 +340,27 @@ bool BpGetAny(BP_TYPE Type, const char* Name, BREAKPOINT* Bp)
     return false;
 }
 
-bool BpUpdateDllPath(const char* module1, BREAKPOINT** newBpInfo)
-{
-    const char* dashPos1 = max(strrchr(module1, '\\'), strrchr(module1, '/'));
-    EXCLUSIVE_ACQUIRE(LockBreakpoints);
-    for(auto & i : breakpoints)
-    {
-        if(i.second.type == BPDLL && i.second.enabled)
-        {
-            if(_stricmp(i.second.mod, module1) == 0)
-            {
-                BREAKPOINT temp;
-                temp = i.second;
-                strcpy_s(temp.mod, module1);
-                temp.addr = ModHashFromName(module1);
-                breakpoints.erase(i.first);
-                auto newItem = breakpoints.insert(std::make_pair(BreakpointKey(BPDLL, temp.addr), temp));
-                *newBpInfo = &newItem.first->second;
-                return true;
-            }
-            const char* dashPos = max(strrchr(i.second.mod, '\\'), strrchr(i.second.mod, '/'));
-            if(dashPos == nullptr)
-                dashPos = i.second.mod;
-            else
-                dashPos += 1;
-            if(dashPos1 != nullptr && _stricmp(dashPos, dashPos1 + 1) == 0) // filename matches
-            {
-                BREAKPOINT temp;
-                temp = i.second;
-                strcpy_s(temp.mod, dashPos1 + 1);
-                temp.addr = ModHashFromName(dashPos1 + 1);
-                breakpoints.erase(i.first);
-                auto newItem = breakpoints.insert(std::make_pair(BreakpointKey(BPDLL, temp.addr), temp));
-                *newBpInfo = &newItem.first->second;
-                return true;
-            }
-        }
-    }
-    *newBpInfo = nullptr;
-    return false;
-}
-
 duint BpGetDLLBpAddr(const char* fileName)
 {
-    const char* dashPos1 = max(strrchr(fileName, '\\'), strrchr(fileName, '/'));
+    const char* dashPos1 = std::max(strrchr(fileName, '\\'), strrchr(fileName, '/'));
     if(dashPos1 == nullptr)
         dashPos1 = fileName;
     else
         dashPos1++;
     return ModHashFromName(dashPos1);
+}
+
+static bool safeDelete(BP_TYPE Type, duint AddressHash)
+{
+    auto itr = breakpoints.find(BreakpointKey(Type, AddressHash));
+    if(itr == breakpoints.end())
+    {
+        return false;
+    }
+
+    BpLogFileRelease(itr->second.logFile);
+    breakpoints.erase(itr);
+    return true;
 }
 
 bool BpDelete(duint Address, BP_TYPE Type)
@@ -279,10 +369,27 @@ bool BpDelete(duint Address, BP_TYPE Type)
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
 
     // Erase the index from the global list
-    if(Type != BPDLL)
-        return (breakpoints.erase(BreakpointKey(Type, ModHashFromAddr(Address))) > 0);
+    if(Type != BPDLL && Type != BPEXCEPTION)
+        return safeDelete(Type, ModHashFromAddr(Address));
     else
-        return (breakpoints.erase(BreakpointKey(BPDLL, Address)) > 0);
+        return safeDelete(Type, Address);
+}
+
+bool BpDelete(const BREAKPOINT & Bp)
+{
+    // Breakpoints without a module can be deleted without special logic
+    if(Bp.type == BPDLL || Bp.type == BPEXCEPTION || Bp.module.empty())
+        return safeDelete(Bp.type, Bp.addr);
+
+    // Extract the RVA from the breakpoint
+    auto rva = Bp.addr;
+    auto loadedBase = ModBaseFromName(Bp.module.c_str());
+    if(loadedBase != 0 && Bp.addr >= loadedBase)
+        rva -= loadedBase;
+
+    // Calculate the breakpoint key with the module hash and rva
+    auto modHash = ModHashFromName(Bp.module.c_str());
+    return safeDelete(Bp.type, modHash + rva);
 }
 
 bool BpEnable(duint Address, BP_TYPE Type, bool Enable)
@@ -299,12 +406,20 @@ bool BpEnable(duint Address, BP_TYPE Type, bool Enable)
     bpInfo->enabled = Enable;
 
     //Re-read oldbytes
-    if(Enable && Type == BPNORMAL)
+    if(Enable && Type == BPNORMAL && MemIsValidReadPtr(Address))
     {
         if(!MemRead(Address, &bpInfo->oldbytes, sizeof(bpInfo->oldbytes)))
             return false;
     }
     return true;
+}
+
+bool BpEnable(const BREAKPOINT & Bp, bool Enable)
+{
+    if(Bp.type == BPDLL || Bp.type == BPEXCEPTION || Bp.module.empty() || ModBaseFromName(Bp.module.c_str()))
+        return BpEnable(Bp.addr, Bp.type, Enable);
+
+    return BpEnable(ModHashFromName(Bp.module.c_str()) + Bp.addr, Bp.type, Enable);
 }
 
 bool BpSetName(duint Address, BP_TYPE Type, const char* Name)
@@ -322,7 +437,7 @@ bool BpSetName(duint Address, BP_TYPE Type, const char* Name)
     if(!bpInfo)
         return false;
 
-    strncpy_s(bpInfo->name, Name, _TRUNCATE);
+    bpInfo->name = Name;
     return true;
 }
 
@@ -352,7 +467,7 @@ bool BpSetBreakCondition(duint Address, BP_TYPE Type, const char* Condition)
     if(!bpInfo)
         return false;
 
-    strncpy_s(bpInfo->breakCondition, Condition, _TRUNCATE);
+    bpInfo->breakCondition = Condition;
     return true;
 }
 
@@ -367,7 +482,7 @@ bool BpSetLogText(duint Address, BP_TYPE Type, const char* Log)
     if(!bpInfo)
         return false;
 
-    strncpy_s(bpInfo->logText, Log, _TRUNCATE);
+    bpInfo->logText = Log;
 
     // Make log breakpoints silent (meaning they don't output the default log).
     bpInfo->silent = *Log != '\0';
@@ -385,7 +500,7 @@ bool BpSetLogCondition(duint Address, BP_TYPE Type, const char* Condition)
     if(!bpInfo)
         return false;
 
-    strncpy_s(bpInfo->logCondition, Condition, _TRUNCATE);
+    bpInfo->logCondition = Condition;
     return true;
 }
 
@@ -400,7 +515,7 @@ bool BpSetCommandText(duint Address, BP_TYPE Type, const char* Cmd)
     if(!bpInfo)
         return false;
 
-    strncpy_s(bpInfo->commandText, Cmd, _TRUNCATE);
+    bpInfo->commandText = Cmd;
     return true;
 }
 
@@ -415,7 +530,25 @@ bool BpSetCommandCondition(duint Address, BP_TYPE Type, const char* Condition)
     if(!bpInfo)
         return false;
 
-    strncpy_s(bpInfo->commandCondition, Condition, _TRUNCATE);
+    bpInfo->commandCondition = Condition;
+    return true;
+}
+
+bool BpSetLogFile(duint Address, BP_TYPE Type, const char* LogFile)
+{
+    ASSERT_DEBUGGING("Command function call");
+    EXCLUSIVE_ACQUIRE(LockBreakpoints);
+
+    // Set breakpoint hit command
+    BREAKPOINT* bpInfo = BpInfoFromAddr(Type, Address);
+
+    if(!bpInfo)
+        return false;
+
+    std::string newLogFile = LogFile;
+    BpLogFileAcquire(newLogFile);
+    BpLogFileRelease(bpInfo->logFile);
+    bpInfo->logFile = std::move(newLogFile);
     return true;
 }
 
@@ -439,13 +572,38 @@ bool BpSetSingleshoot(duint Address, BP_TYPE Type, bool singleshoot)
     ASSERT_DEBUGGING("Command function call");
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
 
-    // Set breakpoint fast resume
+    // Set breakpoint singleshoot
     BREAKPOINT* bpInfo = BpInfoFromAddr(Type, Address);
 
     if(!bpInfo)
         return false;
 
     bpInfo->singleshoot = singleshoot;
+    // Update singleshoot information in TitanEngine
+    switch(Type)
+    {
+    case BPNORMAL:
+        bpInfo->titantype = (bpInfo->titantype & ~UE_SINGLESHOOT) | (singleshoot ? UE_SINGLESHOOT : 0);
+        if(IsBPXEnabled(Address) && bpInfo->enabled)
+        {
+            if(!DeleteBPX(Address))
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Delete breakpoint failed (DeleteBPX): %p\n"), Address);
+            if(!SetBPX(Address, bpInfo->titantype, cbUserBreakpoint))
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Error setting breakpoint at %p! (SetBPX)\n"), Address);
+        }
+        break;
+    case BPMEMORY:
+        if(bpInfo->enabled)
+        {
+            if(!RemoveMemoryBPX(Address, bpInfo->memsize))
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Delete memory breakpoint failed (RemoveMemoryBPX): %p\n"), Address);
+            if(!SetMemoryBPXEx(Address, bpInfo->memsize, (TitanMemoryBreakpointType)bpInfo->titantype, !singleshoot, cbMemoryBreakpoint))
+                dprintf(QT_TRANSLATE_NOOP("DBG", "Could not enable memory breakpoint %p (SetMemoryBPXEx)\n"), Address);
+        }
+        break;
+    default:
+        break;
+    }
     return true;
 }
 
@@ -480,7 +638,7 @@ bool BpEnumAll(BPENUMCALLBACK EnumCallback, const char* Module, duint base)
         // If a module name was sent, check it
         if(Module)
         {
-            if(strcmp(j->second.mod, Module) != 0)
+            if(strcmp(j->second.module.c_str(), Module) != 0)
                 continue;
         }
 
@@ -490,9 +648,9 @@ bool BpEnumAll(BPENUMCALLBACK EnumCallback, const char* Module, duint base)
             if(base) //workaround for some Windows bullshit with compatibility mode
                 bpInfo.addr += base;
             else
-                bpInfo.addr += ModBaseFromName(bpInfo.mod);
+                bpInfo.addr += ModBaseFromName(bpInfo.module.c_str());
         }
-        setBpActive(bpInfo);
+        setBpActive(bpInfo); // address adjusted
 
         // Lock must be released due to callback sub-locks
         SHARED_RELEASE();
@@ -562,6 +720,146 @@ bool BpResetHitCount(duint Address, BP_TYPE Type, uint32 newHitCount)
     return true;
 }
 
+static BPXTYPE BpTypeToBridge(BP_TYPE type)
+{
+    switch(type)
+    {
+    case BPNORMAL:
+        return bp_normal;
+    case BPHARDWARE:
+        return bp_hardware;
+    case BPMEMORY:
+        return bp_memory;
+    case BPDLL:
+        return bp_dll;
+    case BPEXCEPTION:
+        return bp_exception;
+    default:
+        return bp_none;
+    }
+}
+
+static BP_TYPE BpTypeFromBridge(BPXTYPE type)
+{
+    switch(type)
+    {
+    case bp_normal:
+        return BPNORMAL;
+    case bp_hardware:
+        return BPHARDWARE;
+    case bp_memory:
+        return BPMEMORY;
+    case bp_dll:
+        return BPDLL;
+    case bp_exception:
+        return BPEXCEPTION;
+    default:
+        return BPNORMAL;
+    }
+}
+
+static duint BpToBridgeTypeEx(const BREAKPOINT & Bp)
+{
+    switch(Bp.type)
+    {
+    case BPHARDWARE:
+        switch(TITANGETTYPE(Bp.titantype))
+        {
+        case UE_HARDWARE_READWRITE:
+            return hw_access;
+        case UE_HARDWARE_WRITE:
+            return hw_write;
+        case UE_HARDWARE_EXECUTE:
+            return hw_execute;
+        }
+        break;
+    case BPMEMORY:
+        switch(Bp.titantype)
+        {
+        case UE_MEMORY_READ:
+            return mem_read;
+        case UE_MEMORY_WRITE:
+            return mem_write;
+        case UE_MEMORY_EXECUTE:
+            return mem_execute;
+        case UE_MEMORY:
+            return mem_access;
+        }
+        break;
+    case BPDLL:
+        switch(Bp.titantype)
+        {
+        case UE_ON_LIB_LOAD:
+            return dll_load;
+        case UE_ON_LIB_UNLOAD:
+            return dll_unload;
+        case UE_ON_LIB_ALL:
+            return dll_all;
+        }
+        break;
+    case BPEXCEPTION:
+        switch(Bp.titantype)  //1:First-chance, 2:Second-chance, 3:Both
+        {
+        case 1:
+            return ex_firstchance;
+        case 2:
+            return ex_secondchance;
+        case 3:
+            return ex_all;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static BPHWSIZE BpToBridgeHwSize(const BREAKPOINT & Bp)
+{
+    switch(Bp.type)
+    {
+    case BPHARDWARE:
+        switch(TITANGETSIZE(Bp.titantype))
+        {
+        case UE_HARDWARE_SIZE_1:
+            return hw_byte;
+        case UE_HARDWARE_SIZE_2:
+            return hw_word;
+        case UE_HARDWARE_SIZE_4:
+            return hw_dword;
+        case UE_HARDWARE_SIZE_8:
+            return hw_qword;
+        }
+        break;
+    default:
+        break;
+    }
+    return hw_byte;
+}
+
+static duint BpToBridgeHwSlot(const BREAKPOINT & Bp)
+{
+    switch(Bp.type)
+    {
+    case BPHARDWARE:
+        switch(TITANGETDRX(Bp.titantype))
+        {
+        case UE_DR0:
+            return 0;
+        case UE_DR1:
+            return 1;
+        case UE_DR2:
+            return 2;
+        case UE_DR3:
+            return 3;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
 void BpToBridge(const BREAKPOINT* Bp, BRIDGEBP* BridgeBp)
 {
     //
@@ -572,13 +870,13 @@ void BpToBridge(const BREAKPOINT* Bp, BRIDGEBP* BridgeBp)
     ASSERT_NONNULL(BridgeBp);
 
     memset(BridgeBp, 0, sizeof(BRIDGEBP));
-    strncpy_s(BridgeBp->mod, Bp->mod, _TRUNCATE);
-    strncpy_s(BridgeBp->name, Bp->name, _TRUNCATE);
-    strncpy_s(BridgeBp->breakCondition, Bp->breakCondition, _TRUNCATE);
-    strncpy_s(BridgeBp->logText, Bp->logText, _TRUNCATE);
-    strncpy_s(BridgeBp->logCondition, Bp->logCondition, _TRUNCATE);
-    strncpy_s(BridgeBp->commandText, Bp->commandText, _TRUNCATE);
-    strncpy_s(BridgeBp->commandCondition, Bp->commandCondition, _TRUNCATE);
+    strncpy_s(BridgeBp->mod, Bp->module.c_str(), _TRUNCATE);
+    strncpy_s(BridgeBp->name, Bp->name.c_str(), _TRUNCATE);
+    strncpy_s(BridgeBp->breakCondition, Bp->breakCondition.c_str(), _TRUNCATE);
+    strncpy_s(BridgeBp->logText, Bp->logText.c_str(), _TRUNCATE);
+    strncpy_s(BridgeBp->logCondition, Bp->logCondition.c_str(), _TRUNCATE);
+    strncpy_s(BridgeBp->commandText, Bp->commandText.c_str(), _TRUNCATE);
+    strncpy_s(BridgeBp->commandCondition, Bp->commandCondition.c_str(), _TRUNCATE);
 
     BridgeBp->active = Bp->active;
     BridgeBp->addr = Bp->addr;
@@ -588,95 +886,10 @@ void BpToBridge(const BREAKPOINT* Bp, BRIDGEBP* BridgeBp)
     BridgeBp->silent = Bp->silent;
     BridgeBp->hitCount = Bp->hitcount;
 
-    switch(Bp->type)
-    {
-    case BPNORMAL:
-        BridgeBp->type = bp_normal;
-        break;
-    case BPHARDWARE:
-        BridgeBp->type = bp_hardware;
-        switch(TITANGETDRX(Bp->titantype))
-        {
-        case UE_DR0:
-            BridgeBp->slot = 0;
-            break;
-        case UE_DR1:
-            BridgeBp->slot = 1;
-            break;
-        case UE_DR2:
-            BridgeBp->slot = 2;
-            break;
-        case UE_DR3:
-            BridgeBp->slot = 3;
-            break;
-        }
-        switch(TITANGETSIZE(Bp->titantype))
-        {
-        case UE_HARDWARE_SIZE_1:
-            BridgeBp->hwSize = hw_byte;
-            break;
-        case UE_HARDWARE_SIZE_2:
-            BridgeBp->hwSize = hw_word;
-            break;
-        case UE_HARDWARE_SIZE_4:
-            BridgeBp->hwSize = hw_dword;
-            break;
-        case UE_HARDWARE_SIZE_8:
-            BridgeBp->hwSize = hw_qword;
-            break;
-        }
-        switch(TITANGETTYPE(Bp->titantype))
-        {
-        case UE_HARDWARE_READWRITE:
-            BridgeBp->typeEx = hw_access;
-            break;
-        case UE_HARDWARE_WRITE:
-            BridgeBp->typeEx = hw_write;
-            break;
-        case UE_HARDWARE_EXECUTE:
-            BridgeBp->typeEx = hw_execute;
-            break;
-        }
-        break;
-    case BPMEMORY:
-        BridgeBp->type = bp_memory;
-        break;
-    case BPDLL:
-        BridgeBp->type = bp_dll;
-        switch(Bp->titantype)
-        {
-        case UE_ON_LIB_LOAD:
-            BridgeBp->typeEx = dll_load;
-            break;
-        case UE_ON_LIB_UNLOAD:
-            BridgeBp->typeEx = dll_unload;
-            break;
-        case UE_ON_LIB_ALL:
-            BridgeBp->typeEx = dll_all;
-            break;
-        }
-        break;
-    case BPEXCEPTION:
-        BridgeBp->type = bp_exception;
-        switch(Bp->titantype) //1:First-chance, 2:Second-chance, 3:Both
-        {
-        case 1:
-            BridgeBp->typeEx = ex_firstchance;
-            break;
-        case 2:
-            BridgeBp->typeEx = ex_secondchance;
-            break;
-        case 3:
-            BridgeBp->typeEx = ex_all;
-            break;
-        default:
-            __debugbreak();
-        }
-        break;
-    default:
-        BridgeBp->type = bp_none;
-        break;
-    }
+    BridgeBp->type = BpTypeToBridge(Bp->type);
+    BridgeBp->slot = (unsigned short)BpToBridgeHwSlot(*Bp);
+    BridgeBp->hwSize = (unsigned char)BpToBridgeHwSize(*Bp);
+    BridgeBp->typeEx = (unsigned char)BpToBridgeTypeEx(*Bp);
 }
 
 void BpCacheSave(JSON Root)
@@ -708,12 +921,13 @@ void BpCacheSave(JSON Root)
         json_object_set_new(jsonObj, "titantype", json_hex(breakpoint.titantype));
         json_object_set_new(jsonObj, "name", json_string(breakpoint.name));
         if(breakpoint.type != BPEXCEPTION)
-            json_object_set_new(jsonObj, "module", json_string(breakpoint.mod));
+            json_object_set_new(jsonObj, "module", json_string(breakpoint.module));
         json_object_set_new(jsonObj, "breakCondition", json_string(breakpoint.breakCondition));
         json_object_set_new(jsonObj, "logText", json_string(breakpoint.logText));
         json_object_set_new(jsonObj, "logCondition", json_string(breakpoint.logCondition));
         json_object_set_new(jsonObj, "commandText", json_string(breakpoint.commandText));
         json_object_set_new(jsonObj, "commandCondition", json_string(breakpoint.commandCondition));
+        json_object_set_new(jsonObj, "logFile", json_string(breakpoint.logFile));
         json_object_set_new(jsonObj, "fastResume", json_boolean(breakpoint.fastResume));
         json_object_set_new(jsonObj, "silent", json_boolean(breakpoint.silent));
         json_array_append_new(jsonBreakpoints, jsonObj);
@@ -726,15 +940,22 @@ void BpCacheSave(JSON Root)
     json_decref(jsonBreakpoints);
 }
 
-template<typename T>
-static void loadStringValue(JSON value, T & dest, const char* key)
+template<size_t Count>
+static void loadStringValue(JSON value, char(& dest)[Count], const char* key)
 {
     auto text = json_string_value(json_object_get(value, key));
     if(text)
         strncpy_s(dest, text, _TRUNCATE);
 }
 
-void BpCacheLoad(JSON Root)
+static void loadStringValue(JSON value, std::string & dest, const char* key)
+{
+    auto text = json_string_value(json_object_get(value, key));
+    if(text)
+        dest = text;
+}
+
+void BpCacheLoad(JSON Root, bool migrateCommandCondition)
 {
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
 
@@ -750,7 +971,6 @@ void BpCacheLoad(JSON Root)
     json_array_foreach(jsonBreakpoints, i, value)
     {
         BREAKPOINT breakpoint;
-        memset(&breakpoint, 0, sizeof(BREAKPOINT));
 
         breakpoint.type = (BP_TYPE)json_integer_value(json_object_get(value, "type"));
         if(breakpoint.type == BPNORMAL)
@@ -760,16 +980,27 @@ void BpCacheLoad(JSON Root)
         breakpoint.addr = (duint)json_hex_value(json_object_get(value, "address"));
         breakpoint.enabled = json_boolean_value(json_object_get(value, "enabled"));
         breakpoint.titantype = (DWORD)json_hex_value(json_object_get(value, "titantype"));
+        if(breakpoint.type == BPHARDWARE)
+            TITANSETDRX(breakpoint.titantype, UE_DR7); // DR7 is used as a sentinel value to prevent wrongful deletion
 
         // String values
         loadStringValue(value, breakpoint.name, "name");
         if(breakpoint.type != BPEXCEPTION)
-            loadStringValue(value, breakpoint.mod, "module");
+            loadStringValue(value, breakpoint.module, "module");
         loadStringValue(value, breakpoint.breakCondition, "breakCondition");
         loadStringValue(value, breakpoint.logText, "logText");
         loadStringValue(value, breakpoint.logCondition, "logCondition");
         loadStringValue(value, breakpoint.commandText, "commandText");
         loadStringValue(value, breakpoint.commandCondition, "commandCondition");
+        loadStringValue(value, breakpoint.logFile, "logFile");
+        BpLogFileAcquire(breakpoint.logFile);
+
+        // On 2023-06-10 the default of the command condition was changed from $breakpointcondition to 1
+        // If we detect an older database, try to preserve the old behavior.
+        if(migrateCommandCondition && !breakpoint.commandText.empty() && !breakpoint.commandCondition.empty())
+        {
+            breakpoint.commandCondition = "$breakpointcondition";
+        }
 
         // Fast resume
         breakpoint.fastResume = json_boolean_value(json_object_get(value, "fastResume"));
@@ -779,18 +1010,411 @@ void BpCacheLoad(JSON Root)
         duint key;
         if(breakpoint.type != BPDLL)
         {
-            key = ModHashFromName(breakpoint.mod) + breakpoint.addr;
+            key = ModHashFromName(breakpoint.module.c_str()) + breakpoint.addr;
         }
         else
         {
-            key = BpGetDLLBpAddr(breakpoint.mod);
+            // NOTE: full paths in DLL breakpoints are not supported
+            auto slashIdx = breakpoint.module.rfind('\\');
+            if(slashIdx != String::npos)
+                breakpoint.module = breakpoint.module.substr(slashIdx + 1);
+            key = BpGetDLLBpAddr(breakpoint.module.c_str());
+            breakpoint.addr = key;
         }
         breakpoints[BreakpointKey(breakpoint.type, key)] = breakpoint;
     }
 }
 
-void BpClear()
+void BpClear(bool Terminating)
 {
     EXCLUSIVE_ACQUIRE(LockBreakpoints);
     breakpoints.clear();
+
+    // Close breakpoint logs
+    for(const auto & itr : breakpointLogFiles)
+    {
+        if(itr.second.hFile != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(itr.second.hFile);
+        }
+    }
+    breakpointLogFiles.clear();
+}
+
+void BpLogFileAcquire(const std::string & logFile)
+{
+    if(!logFile.empty())
+    {
+        breakpointLogFiles[logFile].refCount++;
+    }
+}
+
+void BpLogFileRelease(const std::string & logFile)
+{
+    if(logFile.empty())
+    {
+        return;
+    }
+
+    auto itr = breakpointLogFiles.find(logFile);
+    if(itr == breakpointLogFiles.end())
+    {
+        // Trying to release a non-existing log file
+        return;
+    }
+
+    if(--itr->second.refCount <= 0)
+    {
+        auto hFile = itr->second.hFile;
+        if(hFile != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(hFile);
+        }
+        breakpointLogFiles.erase(itr);
+    }
+}
+
+HANDLE BpLogFileOpen(const std::string & logFile)
+{
+    SHARED_ACQUIRE(LockBreakpoints);
+
+    auto itr = breakpointLogFiles.find(logFile);
+    if(itr == breakpointLogFiles.end())
+    {
+        // NOTE: This can only happen when there is a programming error
+        SetLastError(ERROR_HANDLE_EOF);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    if(itr->second.hFile != INVALID_HANDLE_VALUE)
+    {
+        itr->second.needsFlush = true;
+        return itr->second.hFile;
+    }
+
+    auto hFile = CreateFileW(
+                     StringUtils::Utf8ToUtf16(logFile).c_str(),
+                     GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                     nullptr,
+                     bTruncateBreakpointLogs ? CREATE_ALWAYS : OPEN_ALWAYS,
+                     FILE_ATTRIBUTE_NORMAL,
+                     nullptr
+                 );
+    if(hFile != INVALID_HANDLE_VALUE)
+    {
+        if(!bTruncateBreakpointLogs)
+        {
+            SetFilePointer(hFile, 0, nullptr, FILE_END);
+        }
+
+        itr->second.hFile = hFile;
+        itr->second.needsFlush = true;
+    }
+    return hFile;
+}
+
+void BpLogFileFlush()
+{
+    SHARED_ACQUIRE(LockBreakpoints);
+    for(auto & itr : breakpointLogFiles)
+    {
+        if(itr.second.needsFlush)
+        {
+            FlushFileBuffers(itr.second.hFile);
+            itr.second.needsFlush = false;
+        }
+    }
+}
+
+// New breakpoint API
+
+static __forceinline BREAKPOINT* BpFromRef(const BP_REF & Ref)
+{
+    if(Ref.type == bp_none)
+        return nullptr;
+
+    auto found = breakpoints.find(BreakpointKey(BpTypeFromBridge(Ref.type), Ref.module + Ref.offset));
+    if(found == breakpoints.end())
+        return nullptr;
+    return &found->second;
+}
+
+template<bool Exclusive = false, typename Func>
+static __forceinline bool BpRefOperation(const BP_REF & Ref, Func && func)
+{
+    SectionLocker < LockBreakpoints, !Exclusive > __Lock;
+    auto bp = BpFromRef(Ref);
+    return bp == nullptr ? false : func(*bp);
+}
+
+std::vector<BP_REF> BpRefList()
+{
+    SHARED_ACQUIRE(LockBreakpoints);
+    std::vector<BP_REF> result;
+    result.reserve(breakpoints.size());
+    for(auto & itr : breakpoints)
+    {
+        const auto & bp = itr.second;
+        BP_REF ref = {};
+        switch(bp.type)
+        {
+        case BPDLL:
+            BpRefDll(ref, bp.module.c_str());
+            break;
+        case BPEXCEPTION:
+            BpRefException(ref, (unsigned int)bp.addr);
+            break;
+        default:
+            ref.type = BpTypeToBridge(bp.type);
+            ref.module = ModHashFromName(bp.module.c_str());
+            ref.offset = bp.addr;
+            break;
+        }
+        // This is the invariant for the breakpoint key.
+        assert(bp.type == itr.first.first && ref.module + ref.offset == itr.first.second);
+        result.push_back(ref);
+    }
+    std::sort(result.begin(), result.end(), [](const BP_REF & a, const BP_REF & b)
+    {
+        auto bpA = BpFromRef(a);
+        auto bpB = BpFromRef(b);
+        return std::make_tuple(bpA->type, bpA->module, bpA->addr) < std::make_tuple(bpB->type, bpB->module, bpB->addr);
+    });
+    return result;
+}
+
+bool BpRefVa(BP_REF & Ref, BPXTYPE Type, duint Va)
+{
+    if(Type == bp_none || Type == bp_dll || Type == bp_exception)
+    {
+        Ref = { bp_none };
+        return false;
+    }
+
+    Ref.type = Type;
+
+    SHARED_ACQUIRE(LockModules);
+    auto info = ModInfoFromAddr(Va);
+    if(info != nullptr)
+    {
+        Ref.module = info->hash;
+        Ref.offset = Va - info->base;
+    }
+    else
+    {
+        Ref.module = 0;
+        Ref.offset = Va;
+    }
+    return true;
+}
+
+bool BpRefRva(BP_REF & Ref, BPXTYPE Type, const char* Module, duint Rva)
+{
+    if(Type == bp_none || Type == bp_dll || Type == bp_exception)
+    {
+        Ref = { bp_none };
+        return false;
+    }
+
+    Ref.type = Type;
+    Ref.module = BpGetDLLBpAddr(Module);
+    Ref.offset = Rva;
+    return false;
+}
+
+void BpRefDll(BP_REF & Ref, const char* Module)
+{
+    Ref.type = bp_dll;
+    Ref.module = BpGetDLLBpAddr(Module);
+    Ref.offset = 0;
+}
+
+void BpRefException(BP_REF & Ref, unsigned int ExceptionCode)
+{
+    Ref.type = bp_exception;
+    Ref.module = 0;
+    Ref.offset = ExceptionCode;
+}
+
+bool BpRefExists(const BP_REF & Ref)
+{
+    SHARED_ACQUIRE(LockBreakpoints);
+    return BpFromRef(Ref) != nullptr;
+}
+
+bool BpGetFieldNumber(const BP_REF & Ref, BP_FIELD Field, duint & Value)
+{
+    return BpRefOperation(Ref, [&](BREAKPOINT & bp)
+    {
+        switch(Field)
+        {
+        case bpf_type:
+            Value = BpTypeToBridge(bp.type);
+            return true;
+        case bpf_offset:
+            Value = bp.addr;
+            return true;
+        case bpf_address:
+            Value = bp.addr;
+            // Add the module base when applicable
+            if(bp.type != BPDLL && bp.type != BPEXCEPTION)
+                Value += ModBaseFromName(bp.module.c_str());
+            return true;
+        case bpf_enabled:
+            Value = bp.enabled;
+            return true;
+        case bpf_singleshoot:
+            Value = bp.singleshoot;
+            return true;
+        case bpf_active:
+            if(bp.type == BPDLL || bp.type == BPEXCEPTION)
+            {
+                Value = true;
+            }
+            else
+            {
+                // HACK: we modify the structure here
+                setBpActive(bp, ModBaseFromName(bp.module.c_str()));
+                Value = bp.active;
+            }
+            return true;
+        case bpf_silent:
+            Value = bp.silent;
+            return true;
+        case bpf_typeex:
+            Value = BpToBridgeTypeEx(bp);
+            return true;
+        case bpf_hwsize:
+            Value = BpToBridgeHwSize(bp);
+            return true;
+        case bpf_hwslot:
+            Value = BpToBridgeHwSlot(bp);
+            return true;
+        case bpf_oldbytes:
+            Value = bp.oldbytes;
+            return true;
+        case bpf_fastresume:
+            Value = bp.fastResume;
+            return true;
+        case bpf_hitcount:
+            Value = bp.hitcount;
+            return true;
+        default:
+            __debugbreak();
+            return false;
+        }
+    });
+}
+
+bool BpSetFieldNumber(const BP_REF & Ref, BP_FIELD Field, duint Value)
+{
+    return BpRefOperation<true>(Ref, [&](BREAKPOINT & bp)
+    {
+        switch(Field)
+        {
+        case bpf_enabled:
+            // TODO: actually enable/disable the breakpoint (requires further refactoring)
+            //bp.enabled = !!Value;
+            return false;
+        case bpf_singleshoot:
+            bp.singleshoot = !!Value;
+            return true;
+        case bpf_silent:
+            bp.silent = !!Value;
+            return true;
+        case bpf_fastresume:
+            bp.fastResume = !!Value;
+            return true;
+        case bpf_hitcount:
+            bp.hitcount = (uint32_t)Value;
+            return true;
+        default:
+            __debugbreak();
+            return false;
+        }
+    });
+}
+
+bool BpGetFieldText(const BP_REF & Ref, BP_FIELD Field, std::string & Value)
+{
+    return BpGetFieldText(Ref, Field, [](const char* str, void* userdata)
+    {
+        *(std::string*)userdata = str;
+    }, &Value);
+}
+
+bool BpGetFieldText(const BP_REF & Ref, BP_FIELD Field, CBSTRING Callback, void* Userdata)
+{
+    return BpRefOperation(Ref, [&](const BREAKPOINT & bp)
+    {
+        switch(Field)
+        {
+        case bpf_module:
+            Callback(bp.module.c_str(), Userdata);
+            return true;
+        case bpf_name:
+            Callback(bp.name.c_str(), Userdata);
+            return true;
+        case bpf_breakcondition:
+            Callback(bp.breakCondition.c_str(), Userdata);
+            return true;
+        case bpf_logtext:
+            Callback(bp.logText.c_str(), Userdata);
+            return true;
+        case bpf_logcondition:
+            Callback(bp.logCondition.c_str(), Userdata);
+            return true;
+        case bpf_commandtext:
+            Callback(bp.commandText.c_str(), Userdata);
+            return true;
+        case bpf_commandcondition:
+            Callback(bp.commandCondition.c_str(), Userdata);
+            return true;
+        case bpf_logfile:
+            Callback(bp.logFile.c_str(), Userdata);
+            return true;
+        default:
+            __debugbreak();
+            return false;
+        }
+    });
+}
+
+bool BpSetFieldText(const BP_REF & Ref, BP_FIELD Field, const char* Value)
+{
+    return BpRefOperation<true>(Ref, [&](BREAKPOINT & bp)
+    {
+        switch(Field)
+        {
+        case bpf_name:
+            bp.name = Value;
+            return true;
+        case bpf_breakcondition:
+            bp.breakCondition = Value;
+            return true;
+        case bpf_logtext:
+            bp.logText = Value;
+            return true;
+        case bpf_logcondition:
+            bp.logCondition = Value;
+            return true;
+        case bpf_commandtext:
+            bp.commandText = Value;
+            return true;
+        case bpf_commandcondition:
+            bp.commandCondition = Value;
+            return true;
+        case bpf_logfile:
+        {
+            std::string newLogFile = Value;
+            BpLogFileAcquire(newLogFile);
+            BpLogFileRelease(bp.logFile);
+            bp.logFile = std::move(newLogFile);
+            return true;
+        }
+        default:
+            __debugbreak();
+            return false;
+        }
+    });
 }

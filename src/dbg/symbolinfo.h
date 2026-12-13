@@ -1,15 +1,18 @@
-#ifndef _SYMBOLINFO_H
-#define _SYMBOLINFO_H
+#pragma once
 
 #include "_global.h"
 
-void SymEnum(duint Base, CBSYMBOLENUM EnumCallback, void* UserData);
-void SymEnumFromCache(duint Base, CBSYMBOLENUM EnumCallback, void* UserData);
+extern duint symbolDownloadingBase;
+
+bool SymEnum(duint Base, CBSYMBOLENUM EnumCallback, void* UserData, duint BeginRva, duint EndRva, unsigned int SymbolMask);
 bool SymGetModuleList(std::vector<SYMBOLMODULEINFO>* List);
 void SymUpdateModuleList();
+bool SymDownloadSymbol(duint Base, const char* SymbolStore);
 void SymDownloadAllSymbols(const char* SymbolStore);
 bool SymAddrFromName(const char* Name, duint* Address);
-String SymGetSymbolicName(duint Address);
+String SymGetSymbolicName(duint Address, bool IncludeAddress = true);
+bool SymbolFromAddressExact(duint address, SYMBOLINFO* info);
+bool SymbolFromAddressExactOrLower(duint address, SYMBOLINFO* info);
 
 /**
 \brief Gets the source code file name and line from an address.
@@ -18,6 +21,6 @@ String SymGetSymbolicName(duint Address);
 \param [out] nLine Line number. Can be null.
 \return true if it succeeds, false if it fails.
 */
-bool SymGetSourceLine(duint Cip, char* FileName, int* Line, DWORD* displacement = nullptr);
+bool SymGetSourceLine(duint Cip, char* FileName, int* Line, duint* displacement = nullptr);
 
-#endif // _SYMBOLINFO_H
+bool SymGetSourceAddr(duint Module, const char* FileName, int Line, duint* Address);

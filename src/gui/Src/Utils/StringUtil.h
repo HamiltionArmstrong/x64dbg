@@ -1,5 +1,4 @@
-#ifndef STRINGUTIL_H
-#define STRINGUTIL_H
+#pragma once
 
 #include <sstream>
 #include <iomanip>
@@ -20,11 +19,11 @@ inline QString ToPtrString(duint Address)
 
     char temp[32];
 #ifdef _WIN64
-    sprintf_s(temp, "%016llX", Address);
+    auto size = sprintf_s(temp, "%016llX", Address);
 #else
-    sprintf_s(temp, "%08X", Address);
+    auto size = sprintf_s(temp, "%08X", Address);
 #endif // _WIN64
-    return QString(temp);
+    return QString::fromLatin1(temp, size);
 }
 
 inline QString ToLongLongHexString(unsigned long long Value)
@@ -70,37 +69,52 @@ inline QString ToWordString(unsigned short Value)
     return QString(temp);
 }
 
-template<typename T>
-inline QString ToFloatingString(void* buffer)
+inline QString ToDwordString(unsigned int Value)
 {
-    auto value = *(T*)buffer;
-    std::stringstream wFloatingStr;
-    wFloatingStr << std::setprecision(std::numeric_limits<T>::digits10) << value;
-    return QString::fromStdString(wFloatingStr.str());
+    char temp[16];
+    sprintf_s(temp, "%08X", Value);
+    return QString(temp);
 }
 
 template<typename T>
-inline QString ToIntegralString(void* buffer)
+inline QString ToFloatingString(const void* buffer, int precision)
 {
-    auto value = *(T*)buffer;
+    auto value = *(const T*)buffer;
+    std::stringstream floatingStr;
+    floatingStr << std::setprecision(precision) << value;
+    return QString::fromStdString(floatingStr.str());
+}
+
+template<typename T>
+inline QString ToIntegralString(const void* buffer)
+{
+    auto value = *(const T*)buffer;
     return ToLongLongHexString(value);
 }
 
-inline QString ToFloatString(void* buffer)
+inline QString ToFloatString(const void* buffer, int precision = std::numeric_limits<float>::digits10)
 {
-    return ToFloatingString<float>(buffer);
+    return ToFloatingString<float>(buffer, precision);
 }
 
-inline QString ToDoubleString(void* buffer)
+inline QString ToDoubleString(const void* buffer, int precision = std::numeric_limits<double>::digits10)
 {
-    return ToFloatingString<double>(buffer);
+    return ToFloatingString<double>(buffer, precision);
 }
 
-QString ToLongDoubleString(void* buffer);
+QString ToLongDoubleString(const void* buffer);
+
+// yyyyMMdd-HHmmss (useful for file suffix)
+QString isoDateTime();
 
 QString ToDateString(const QDate & date);
 
-QString GetDataTypeString(void* buffer, duint size, ENCODETYPE type);
+QString fillValue(const char* value, int valsize = 2, bool bFpuRegistersLittleEndian = false);
+QString composeRegTextXMM(const char* value, int mode);
+QString composeRegTextYMM(const char* value, int mode);
+QString composeRegTextZMM(const char* value, int mode);
+
+QString GetDataTypeString(const void* buffer, duint size, ENCODETYPE type);
 
 inline QDate GetCompileDate()
 {
@@ -133,4 +147,6 @@ bool GetCommentFormat(duint addr, QString & comment, bool* autoComment = nullptr
 
 QString EscapeCh(QChar ch);
 
-#endif // STRINGUTIL_H
+QString DbgCmdEscape(QString argument);
+
+QString StringFormatInline(const QString & format);

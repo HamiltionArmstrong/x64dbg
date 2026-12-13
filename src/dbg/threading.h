@@ -1,12 +1,10 @@
-#ifndef _THREADING_H
-#define _THREADING_H
+#pragma once
 
 #include "_global.h"
 
 enum WAIT_ID
 {
     WAITID_RUN,
-    WAITID_STOP,
     WAITID_LAST
 };
 
@@ -26,13 +24,15 @@ void waitdeinitialize();
 // Win Vista and newer: (Faster) SRW locks used
 // Win 2003 and older:  (Slower) Critical sections used
 //
-#define EXCLUSIVE_ACQUIRE(Index)    SectionLocker<Index, false> __ThreadLock
-#define EXCLUSIVE_REACQUIRE()       __ThreadLock.Lock()
-#define EXCLUSIVE_RELEASE()         __ThreadLock.Unlock()
+#define EXCLUSIVE_ACQUIRE(Index)     SectionLocker<Index, false> __ThreadLock
+#define EXCLUSIVE_ACQUIRE_GUI(Index) SectionLocker<Index, false, true> __ThreadLock
+#define EXCLUSIVE_REACQUIRE()        __ThreadLock.Lock()
+#define EXCLUSIVE_RELEASE()          __ThreadLock.Unlock()
 
-#define SHARED_ACQUIRE(Index)       SectionLocker<Index, true> __SThreadLock
-#define SHARED_REACQUIRE()          __SThreadLock.Lock()
-#define SHARED_RELEASE()            __SThreadLock.Unlock()
+#define SHARED_ACQUIRE(Index)        SectionLocker<Index, true> __SThreadLock
+#define SHARED_ACQUIRE_GUI(Index)    SectionLocker<Index, true, true> __SThreadLock
+#define SHARED_REACQUIRE()           __SThreadLock.Lock()
+#define SHARED_RELEASE()             __SThreadLock.Unlock()
 
 enum SectionLock
 {
@@ -74,14 +74,26 @@ enum SectionLock
     LockModuleHashes,
     LockFormatFunctions,
     LockDllBreakpoints,
+    LockHandleCache,
+    LockScriptLineMap,
+    LockScriptBreakpoints,
+    LockAddressColors,
 
     // Number of elements in this enumeration. Must always be the last index.
     LockLast
 };
 
+template<typename T>
+struct DBG_ALIGNAS(64) CacheAligned
+{
+    T value;
+
+    T* operator&() { return &value; }
+};
+
 class SectionLockerGlobal
 {
-    template<SectionLock LockIndex, bool Shared>
+    template<SectionLock LockIndex, bool Shared, bool ProcessGuiEvents>
     friend class SectionLocker;
 
 public:
@@ -89,79 +101,85 @@ public:
     static void Deinitialize();
 
 private:
-    static inline void AcquireLock(SectionLock LockIndex, bool Shared)
+    template<SectionLock LockIndex, bool Shared, bool ProcessGuiEvents>
+    static void AcquireLock()
     {
-        if(m_SRWLocks)
+        auto threadId = GetCurrentThreadId();
+
+        auto srwLock = &m_srwLocks[LockIndex];
+
+        if(Shared)
         {
-            if(Shared)
-            {
-                if(m_owner[LockIndex].thread == GetCurrentThreadId())
-                    return;
-
-                m_AcquireSRWLockShared(&m_srwLocks[LockIndex]);
+            if(m_exclusiveOwner[LockIndex].threadId == threadId)
                 return;
-            }
 
-            if(m_owner[LockIndex].thread == GetCurrentThreadId())
+            if(ProcessGuiEvents && threadId == m_guiMainThreadId)
             {
-                assert(m_owner[LockIndex].count > 0);
-                m_owner[LockIndex].count++;
-                return;
+                while(!TryAcquireSRWLockShared(srwLock))
+                    GuiProcessEvents();
             }
+            else
+            {
+                AcquireSRWLockShared(srwLock);
+            }
+            return;
+        }
 
-            m_AcquireSRWLockExclusive(&m_srwLocks[LockIndex]);
+        if(m_exclusiveOwner[LockIndex].threadId == threadId)
+        {
+            assert(m_exclusiveOwner[LockIndex].count > 0);
+            m_exclusiveOwner[LockIndex].count++;
+            return;
+        }
 
-            assert(m_owner[LockIndex].thread == 0);
-            assert(m_owner[LockIndex].count == 0);
-            m_owner[LockIndex].thread = GetCurrentThreadId();
-            m_owner[LockIndex].count = 1;
+        if(ProcessGuiEvents && threadId == m_guiMainThreadId)
+        {
+            while(!TryAcquireSRWLockExclusive(srwLock))
+                GuiProcessEvents();
         }
         else
-            EnterCriticalSection(&m_crLocks[LockIndex]);
-    }
-
-    static inline void ReleaseLock(SectionLock LockIndex, bool Shared)
-    {
-        if(m_SRWLocks)
         {
-            if(Shared)
-            {
-                if(m_owner[LockIndex].thread == GetCurrentThreadId())
-                    return;
-
-                m_ReleaseSRWLockShared(&m_srwLocks[LockIndex]);
-                return;
-            }
-
-            assert(m_owner[LockIndex].count && m_owner[LockIndex].thread);
-            m_owner[LockIndex].count--;
-
-            if(m_owner[LockIndex].count == 0)
-            {
-                m_owner[LockIndex].thread = 0;
-                m_ReleaseSRWLockExclusive(&m_srwLocks[LockIndex]);
-            }
+            AcquireSRWLockExclusive(srwLock);
         }
-        else
-            LeaveCriticalSection(&m_crLocks[LockIndex]);
+
+        assert(m_exclusiveOwner[LockIndex].threadId == 0);
+        assert(m_exclusiveOwner[LockIndex].count == 0);
+        m_exclusiveOwner[LockIndex].threadId = threadId;
+        m_exclusiveOwner[LockIndex].count = 1;
     }
 
-    typedef void (WINAPI* SRWLOCKFUNCTION)(PSRWLOCK SWRLock);
+    template<SectionLock LockIndex, bool Shared>
+    static void ReleaseLock()
+    {
+        if(Shared)
+        {
+            if(m_exclusiveOwner[LockIndex].threadId == GetCurrentThreadId())
+                return;
+
+            ReleaseSRWLockShared(&m_srwLocks[LockIndex]);
+            return;
+        }
+
+        assert(m_exclusiveOwner[LockIndex].count && m_exclusiveOwner[LockIndex].threadId);
+        m_exclusiveOwner[LockIndex].count--;
+
+        if(m_exclusiveOwner[LockIndex].count == 0)
+        {
+            m_exclusiveOwner[LockIndex].threadId = 0;
+            ReleaseSRWLockExclusive(&m_srwLocks[LockIndex]);
+        }
+    }
 
     static bool m_Initialized;
-    static bool m_SRWLocks;
-    struct owner_info { DWORD thread; size_t count; };
-    static owner_info m_owner[SectionLock::LockLast];
-    static SRWLOCK m_srwLocks[SectionLock::LockLast];
-    static CRITICAL_SECTION m_crLocks[SectionLock::LockLast];
-    static SRWLOCKFUNCTION m_InitializeSRWLock;
-    static SRWLOCKFUNCTION m_AcquireSRWLockShared;
-    static SRWLOCKFUNCTION m_AcquireSRWLockExclusive;
-    static SRWLOCKFUNCTION m_ReleaseSRWLockShared;
-    static SRWLOCKFUNCTION m_ReleaseSRWLockExclusive;
+
+    struct DBG_ALIGNAS(64) owner_info { DWORD threadId; size_t count; };
+    static owner_info m_exclusiveOwner[SectionLock::LockLast];
+    static CacheAligned<SRWLOCK> m_srwLocks[SectionLock::LockLast];
+    static CacheAligned<CRITICAL_SECTION> m_crLocks[SectionLock::LockLast];
+    static DWORD m_guiMainThreadId;
 };
 
-template<SectionLock LockIndex, bool Shared>
+template<SectionLock LockIndex, bool Shared, bool ProcessGuiEvents = false>
 class SectionLocker
 {
 public:
@@ -182,7 +200,7 @@ public:
 
     inline void Lock()
     {
-        Internal::AcquireLock(LockIndex, Shared);
+        Internal::AcquireLock<LockIndex, Shared, ProcessGuiEvents>();
 
         // We cannot recursively lock more than 255 times.
         assert(m_LockCount < 255);
@@ -197,7 +215,7 @@ public:
 
         m_LockCount--;
 
-        Internal::ReleaseLock(LockIndex, Shared);
+        Internal::ReleaseLock<LockIndex, Shared>();
     }
 
 protected:
@@ -207,4 +225,20 @@ private:
     using Internal = SectionLockerGlobal;
 };
 
-#endif // _THREADING_H
+template <SectionLock LockIndex, bool ProcessGuiEvents = false>
+using SharedSectionLocker = SectionLocker<LockIndex, true, ProcessGuiEvents>;
+
+template <SectionLock LockIndex, bool ProcessGuiEvents = false>
+using ExclusiveSectionLocker = SectionLocker<LockIndex, false, ProcessGuiEvents>;
+
+struct TLSData
+{
+    String moduleHashLower;
+
+    TLSData();
+    TLSData(const TLSData &) = delete;
+    TLSData & operator=(const TLSData &) = delete;
+
+    static bool notify(DWORD fdwReason);
+    static TLSData* get();
+};

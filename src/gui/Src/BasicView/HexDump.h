@@ -1,17 +1,16 @@
-#ifndef _HEXDUMP_H
-#define _HEXDUMP_H
+#pragma once
 
 #include "AbstractTableView.h"
-#include "RichTextPainter.h"
-#include "MemoryPage.h"
-#include "VaHistory.h"
-#include <QTextCodec>
+#include <Utils/RichTextPainter.h>
+#include <Memory/MemoryPage.h>
+#include <Utils/VaHistory.h>
+#include <Disassembler/Architecture.h>
 
 class HexDump : public AbstractTableView
 {
     Q_OBJECT
 public:
-    enum DataSize_e
+    enum DataSize
     {
         Byte = 1,
         Word = 2,
@@ -20,7 +19,7 @@ public:
         Tword = 10
     };
 
-    enum ByteViewMode_e
+    enum ByteViewMode
     {
         HexByte,
         AsciiByte,
@@ -28,15 +27,16 @@ public:
         UnsignedDecByte
     };
 
-    enum WordViewMode_e
+    enum WordViewMode
     {
         HexWord,
         UnicodeWord,
         SignedDecWord,
-        UnsignedDecWord
+        UnsignedDecWord,
+        HalfFloatWord //half precision floatint point
     };
 
-    enum DwordViewMode_e
+    enum DwordViewMode
     {
         HexDword,
         SignedDecDword,
@@ -44,7 +44,7 @@ public:
         FloatDword //sizeof(float)=4
     };
 
-    enum QwordViewMode_e
+    enum QwordViewMode
     {
         HexQword,
         SignedDecQword,
@@ -52,110 +52,102 @@ public:
         DoubleQword //sizeof(double)=8
     };
 
-    enum TwordViewMode_e
+    enum TwordViewMode
     {
         FloatTword
     };
 
-    typedef struct _DataDescriptor_t
+    struct DataDescriptor
     {
-        DataSize_e itemSize; // Items size
+        DataSize itemSize; // Items size
         union // View mode
         {
-            ByteViewMode_e byteMode;
-            WordViewMode_e wordMode;
-            DwordViewMode_e dwordMode;
-            QwordViewMode_e qwordMode;
-            TwordViewMode_e twordMode;
+            ByteViewMode byteMode;
+            WordViewMode wordMode;
+            DwordViewMode dwordMode;
+            QwordViewMode qwordMode;
+            TwordViewMode twordMode;
         };
-    } DataDescriptor_t;
+    };
 
-    struct ColumnDescriptor_t
+    struct ColumnDescriptor
     {
         bool isData = true;
         int itemCount = 16;
         int separator = 0;
-        QTextCodec* textCodec; //name of the text codec (leave empty if you want to keep your sanity)
-        DataDescriptor_t data;
-
-        explicit ColumnDescriptor_t()
-            : textCodec(nullptr)
-        {
-        }
+        QByteArray textEncoding; // name of the text codec (leave empty if you want to keep your sanity)
+        DataDescriptor data;
+        std::function<void()> columnSwitch;
     };
 
-    explicit HexDump(QWidget* parent = 0);
-    virtual ~HexDump();
+    explicit HexDump(Architecture* architecture, QWidget* parent = nullptr, MemoryPage* memPage = nullptr);
+    ~HexDump() override;
 
     // Configuration
-    virtual void updateColors();
-    virtual void updateFonts();
-    virtual void updateShortcuts();
+    void updateColors() override;
+    void updateFonts() override;
+    void updateShortcuts() override;
 
-    //QString getStringToPrint(int rowBase, int rowOffset, int col);
-    void mouseMoveEvent(QMouseEvent* event);
-    void mousePressEvent(QMouseEvent* event);
-    void mouseReleaseEvent(QMouseEvent* event);
-    void keyPressEvent(QKeyEvent* event);
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
 
-    QString paintContent(QPainter* painter, dsint rowBase, int rowOffset, int col, int x, int y, int w, int h);
+    QString paintContent(QPainter* painter, duint row, duint column, int x, int y, int w, int h) override;
     void paintGraphicDump(QPainter* painter, int x, int y, int addr);
-
-    void printSelected(QPainter* painter, dsint rowBase, int rowOffset, int col, int x, int y, int w, int h);
+    void printBackground(QPainter* painter, duint row, duint column, int x, int y, int w, int h);
 
     // Selection Management
-    void expandSelectionUpTo(dsint rva);
-    void setSingleSelection(dsint rva);
-    dsint getInitialSelection();
-    dsint getSelectionStart();
-    dsint getSelectionEnd();
-    bool isSelected(dsint rva);
+    void expandSelectionUpTo(duint rva);
+    void setSingleSelection(duint rva);
+    duint getInitialSelection() const;
+    duint getSelectionStart() const;
+    duint getSelectionEnd() const;
+    bool isSelected(duint rva) const;
 
-    virtual void getColumnRichText(int col, dsint rva, RichTextPainter::List & richText);
-    int getSizeOf(DataSize_e size);
+    virtual void getColumnRichText(duint column, duint rva, RichTextPainter::List & richText) const;
 
-    void toString(DataDescriptor_t desc, duint rva, byte_t* data, RichTextPainter::CustomRichText_t & richText);
+    static size_t getSizeOf(DataSize size);
 
-    void byteToString(duint rva, byte_t byte, ByteViewMode_e mode, RichTextPainter::CustomRichText_t & richText);
-    void wordToString(duint rva, uint16 word, WordViewMode_e mode, RichTextPainter::CustomRichText_t & richText);
-    void dwordToString(duint rva, uint32 dword, DwordViewMode_e mode, RichTextPainter::CustomRichText_t & richText);
-    void qwordToString(duint rva, uint64 qword, QwordViewMode_e mode, RichTextPainter::CustomRichText_t & richText);
-    void twordToString(duint rva, void* tword, TwordViewMode_e mode, RichTextPainter::CustomRichText_t & richText);
+    void toString(DataDescriptor desc, duint rva, const uint8_t* data, RichTextPainter::CustomRichText_t & richText) const;
 
-    int getStringMaxLength(DataDescriptor_t desc);
+    void byteToString(duint rva, uint8_t byte, ByteViewMode mode, RichTextPainter::CustomRichText_t & richText) const;
+    void wordToString(duint rva, uint16_t word, WordViewMode mode, RichTextPainter::CustomRichText_t & richText) const;
+    static void dwordToString(duint rva, uint32_t dword, DwordViewMode mode, RichTextPainter::CustomRichText_t & richText);
+    static void qwordToString(duint rva, uint64_t qword, QwordViewMode mode, RichTextPainter::CustomRichText_t & richText);
+    static void twordToString(duint rva, const void* tword, TwordViewMode mode, RichTextPainter::CustomRichText_t & richText);
 
-    int byteStringMaxLength(ByteViewMode_e mode);
-    int wordStringMaxLength(WordViewMode_e mode);
-    int dwordStringMaxLength(DwordViewMode_e mode);
-    int qwordStringMaxLength(QwordViewMode_e mode);
-    int twordStringMaxLength(TwordViewMode_e mode);
+    int getItemIndexFromX(int x) const;
+    duint getItemStartingAddress(int x, int y);
 
-    int getItemIndexFromX(int x);
-    dsint getItemStartingAddress(int x, int y);
-
-    int getBytePerRowCount();
-    int getItemPixelWidth(ColumnDescriptor_t desc);
+    size_t getBytePerRowCount() const;
+    int getItemPixelWidth(ColumnDescriptor desc) const;
 
     //descriptor management
-    void appendDescriptor(int width, QString title, bool clickable, ColumnDescriptor_t descriptor);
-    void appendResetDescriptor(int width, QString title, bool clickable, ColumnDescriptor_t descriptor);
+    void appendDescriptor(int width, QString title, bool clickable, ColumnDescriptor descriptor);
+    void appendResetDescriptor(int width, QString title, bool clickable, ColumnDescriptor descriptor);
     void clearDescriptors();
 
-    void printDumpAt(dsint parVA, bool select, bool repaint = true, bool updateTableOffset = true);
-    duint rvaToVa(dsint rva);
-    duint getTableOffsetRva();
-    QString makeAddrText(duint va);
-    QString makeCopyText();
+    virtual void printDumpAt(duint parVA, bool select, bool repaint = true, bool updateTableOffset = true);
+    duint rvaToVa(duint rva) const;
+
+    duint getTableOffsetRva() const;
+    QString makeAddrText(duint va) const;
+    QString makeCopyText() const;
 
     void setupCopyMenu();
 
     VaHistory mHistory;
 
+    //color
+    void setAddressColor(duint vaStart, duint vaEnd, unsigned int color);
+    void clearAddressColor(duint vaStart, duint vaEnd);
 signals:
     void selectionUpdated();
 
 public slots:
-    void printDumpAt(dsint parVA);
+    void printDumpAt(duint parVA);
     void debugStateChanged(DBGSTATE state);
     void updateDumpSlot();
     void copySelectionSlot();
@@ -163,20 +155,26 @@ public slots:
     void copyRvaSlot();
     void gotoPreviousSlot();
     void gotoNextSlot();
+    void updateSelectionUnderline();
+    void selectionChangedSlot();
 
 private:
-    enum GuiState_t {NoState, MultiRowsSelectionState};
-
-    typedef struct _RowDescriptor_t
+    enum GuiState
     {
-        dsint firstSelectedIndex;
-        dsint fromIndex;
-        dsint toIndex;
-    } SelectionData_t;
+        NoState,
+        MultiRowsSelectionState
+    };
 
-    SelectionData_t mSelection;
+    struct SelectionData
+    {
+        duint firstSelectedIndex = 0;
+        duint fromIndex = 0;
+        duint toIndex = 0;
+    };
 
-    GuiState_t mGuiState;
+    SelectionData mSelection;
+
+    GuiState mGuiState;
     QChar mNonprintReplace;
     QChar mNullReplace;
 
@@ -193,6 +191,8 @@ private:
     QColor mByteIsPrintColor;
     QColor mByteIsPrintBackgroundColor;
 
+    std::vector<QColor> mAddressColorPresets;
+
     QColor mUserModuleCodePointerHighlightColor;
     QColor mUserModuleDataPointerHighlightColor;
     QColor mSystemModuleCodePointerHighlightColor;
@@ -200,18 +200,43 @@ private:
     QColor mUnknownCodePointerHighlightColor;
     QColor mUnknownDataPointerHighlightColor;
 
+    struct UpdateCache
+    {
+        duint memBase = 0;
+        duint memSize = 0;
+        duint rva = 0;
+        duint size = 0;
+
+        bool operator==(const UpdateCache & o) const
+        {
+            return std::tie(memBase, memSize, rva, size) == std::tie(o.memBase, o.memSize, o.rva, o.size);
+        }
+    } mUpdateCache;
+    std::vector<uint8_t> mUpdateCacheData;
+    std::vector<uint8_t> mUpdateCacheTemp;
+    mutable std::vector<uint8_t> mReadBuffer;
+
+    std::vector<uint8_t> mUnderlineBuffer;
+    std::vector<std::pair<duint, duint>> mUnderlineRanges;
+
 protected:
-    MemoryPage* mMemPage;
-    int mByteOffset;
-    QList<ColumnDescriptor_t> mDescriptor;
+    void prepareData() override;
+
+    Architecture* mArchitecture = nullptr;
+    MemoryPage* mMemPage = nullptr;
+    dsint mByteOffset = 0;
+    QList<ColumnDescriptor> mDescriptor;
     int mForceColumn;
     bool mRvaDisplayEnabled;
     duint mRvaDisplayBase;
-    dsint mRvaDisplayPageBase;
+    duint mRvaDisplayPageBase;
     QString mSyncAddrExpression;
     QAction* mCopyAddress;
     QAction* mCopyRva;
     QAction* mCopySelection;
+    duint mUnderlineRangeStartVa = 0;
+    duint mUnderlineRangeEndVa = 0;
+    bool mPointerUnderliningEnabled = true;
+    bool mSelectionUnderliningEnabled = false;
+    int accessibilitySelectedRow() const override;
 };
-
-#endif // _HEXDUMP_H

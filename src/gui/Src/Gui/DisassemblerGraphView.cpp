@@ -1,11 +1,9 @@
 #include "DisassemblerGraphView.h"
 #include "MenuBuilder.h"
 #include "CachedFontMetrics.h"
-#include "QBeaEngine.h"
+#include "QZydis.h"
 #include "GotoDialog.h"
 #include "XrefBrowseDialog.h"
-#include "LineEditDialog.h"
-#include "SnowmanView.h"
 #include <vector>
 #include <QPainter>
 #include <QScrollBar>
@@ -14,36 +12,38 @@
 #include <QMimeData>
 #include <QFileDialog>
 #include <QMessageBox>
-#include "BreakpointMenu.h"
+#include "CommonActions.h"
+#include "StringUtil.h"
+#include "MiscUtil.h"
+#include <QMainWindow>
+#include <QPdfWriter>
 
-DisassemblerGraphView::DisassemblerGraphView(QWidget* parent)
+DisassemblerGraphView::DisassemblerGraphView(Architecture* architecture, QWidget* parent)
     : QAbstractScrollArea(parent),
-      mFontMetrics(nullptr),
-      currentGraph(duint(0)),
-      disasm(ConfigUint("Disassembler", "MaxModuleSize")),
-      mCip(0),
-      mGoto(nullptr),
-      syncOrigin(false),
-      forceCenter(false),
-      layoutType(LayoutType::Medium),
-      mHistoryLock(false),
-      mXrefDlg(nullptr)
+      mArchitecture(architecture),
+      currentGraph(0),
+      disasm(ConfigUint("Disassembler", "MaxModuleSize"), architecture),
+      layoutType(LayoutType::Medium)
 {
     this->status = "Loading...";
 
     //Start disassembly view at the entry point of the binary
-    this->function = 0;
-    this->ready = false;
-    this->desired_pos = nullptr;
-    this->highlight_token = nullptr;
-    this->cur_instr = 0;
-    this->scroll_base_x = 0;
-    this->scroll_base_y = 0;
-    this->scroll_mode = false;
-    this->drawOverview = false;
-    this->onlySummary = false;
-    this->blocks.clear();
-    this->saveGraph = false;
+    resetGraph();
+
+    //Initialize zoom values
+    this->graphZoomMode = ConfigBool("Gui", "GraphZoomMode");
+    this->zoomLevel = 1;
+    this->zoomLevelOld = 1;
+    this->zoomStep = 0.1;
+    this->zoomOverviewValue = 0.5; //text is hidden
+    this->zoomMaximum = 1;
+
+    //zoomScrollThreshold (relative to viewport size) adds fixed free space around the graph in order to make it free to move/scale
+    //0.9 makes at least 10% of the graph allways visible regardless of scroll value
+    //0.5 - at least half of the graph
+    //0 - no margins ()
+    //this->zoomScrollThreshold = 1; // default now
+    //TODO: implement ^^^
 
     this->initFont();
 
@@ -54,8 +54,10 @@ DisassemblerGraphView::DisassemblerGraphView(QWidget* parent)
     this->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     this->horizontalScrollBar()->setSingleStep(this->charWidth);
     this->verticalScrollBar()->setSingleStep(this->charHeight);
-    QSize areaSize = this->viewport()->size();
-    this->adjustSize(areaSize.width(), areaSize.height());
+    this->setWindowIcon(DIcon("graph"));
+
+    //QSize areaSize = this->viewport()->size();             <-\
+    //this->adjustSize(areaSize.width(), areaSize.height()); <-- useless at this point (?)
 
     //Setup context menu
     setupContextMenu();
@@ -65,8 +67,9 @@ DisassemblerGraphView::DisassemblerGraphView(QWidget* parent)
     connect(Bridge::getBridge(), SIGNAL(graphAt(duint)), this, SLOT(graphAtSlot(duint)));
     connect(Bridge::getBridge(), SIGNAL(updateGraph()), this, SLOT(updateGraphSlot()));
     connect(Bridge::getBridge(), SIGNAL(selectionGraphGet(SELECTIONDATA*)), this, SLOT(selectionGetSlot(SELECTIONDATA*)));
-    connect(Bridge::getBridge(), SIGNAL(disassembleAt(dsint, dsint)), this, SLOT(disassembleAtSlot(dsint, dsint)));
-    connect(Bridge::getBridge(), SIGNAL(focusGraph()), this, SLOT(setFocus()));
+    connect(Bridge::getBridge(), SIGNAL(disassembleAt(duint, duint)), this, SLOT(disassembleAtSlot(duint, duint)));
+    connect(Bridge::getBridge(), SIGNAL(getCurrentGraph(BridgeCFGraphList*)), this, SLOT(getCurrentGraphSlot(BridgeCFGraphList*)));
+    connect(Bridge::getBridge(), SIGNAL(dbgStateChanged(DBGSTATE)), this, SLOT(dbgStateChangedSlot(DBGSTATE)));
 
     //Connect to config
     connect(Config(), SIGNAL(colorsUpdated()), this, SLOT(colorsUpdatedSlot()));
@@ -74,12 +77,32 @@ DisassemblerGraphView::DisassemblerGraphView(QWidget* parent)
     connect(Config(), SIGNAL(shortcutsUpdated()), this, SLOT(shortcutsUpdatedSlot()));
     connect(Config(), SIGNAL(tokenizerConfigUpdated()), this, SLOT(tokenizerConfigUpdatedSlot()));
 
-    colorsUpdatedSlot();
+    //colorsUpdatedSlot(); <-- already called somewhere
 }
 
-DisassemblerGraphView::~DisassemblerGraphView()
+DisassemblerGraphView::~DisassemblerGraphView() {}
+
+void DisassemblerGraphView::resetGraph()
 {
-    delete this->highlight_token;
+    this->function = 0;
+    this->ready = false;
+    this->viewportReady = false;
+    this->desired_pos = nullptr;
+    this->mHighlightToken = ZydisTokenizer::SingleToken();
+    this->mHighlightingModeEnabled = false;
+    this->cur_instr = 0;
+    this->scroll_base_x = 0;
+    this->scroll_base_y = 0;
+    this->scroll_mode = false;
+    this->drawOverview = false;
+    this->onlySummary = false;
+    this->blocks.clear();
+
+    this->analysis = Analysis();
+    this->currentGraph = BridgeCFGraph(0);
+    this->currentBlockMap.clear();
+
+    this->syncOrigin = false;
 }
 
 void DisassemblerGraphView::initFont()
@@ -95,28 +118,99 @@ void DisassemblerGraphView::initFont()
     mFontMetrics = new CachedFontMetrics(this, font());
 }
 
-void DisassemblerGraphView::adjustSize(int width, int height)
+void DisassemblerGraphView::adjustSize(int viewportWidth, int viewportHeight, QPoint mousePosition, bool fitToWindow)
 {
-    //Recompute size information
-    this->renderWidth = this->width;
-    this->renderHeight = this->height;
-    this->renderXOfs = 0;
-    this->renderYOfs = 0;
-    if(this->renderWidth < width)
+    //bugfix - resize event (during several initial calls) may reset correct adjustment already made
+    if(viewportHeight < 30)
+        return;
+
+    //When zoom mode is enabled, graph turns to a free scallable object with ability to zoom in/out on any point (like IDA)
+    if(graphZoomMode)
     {
-        this->renderXOfs = (width - this->renderWidth) / 2;
-        this->renderWidth = width;
+        qreal graphWidth = this->width;
+        qreal graphHeight = this->height;
+        int hScrollRange;
+        int vScrollRange;
+
+        renderWidth = graphWidth * zoomLevel;
+        renderHeight = graphHeight * zoomLevel;
+        renderXOfs = viewportWidth;
+        renderYOfs = viewportHeight;
+
+        //Adjust scroll bar range
+        hScrollRange = renderWidth + viewportWidth;
+        vScrollRange = renderHeight + viewportHeight;
+
+        QPointF deltaMouseReal;
+        QPointF deltaMouseDiff;
+
+        //Addition to scrool position depending on viewport offset
+        qreal zoomStepReal; //real step which may differ from default step
+        if(zoomDirection > 0)
+        {
+            zoomStepReal = (zoomLevel - zoomLevelOld) / zoomLevel;
+            zoomStepReal /= (1 - zoomStepReal);
+        }
+        else
+        {
+            zoomStepReal = (zoomLevelOld - zoomLevel) / zoomLevelOld;
+        }
+        qreal deltaXOfs = renderXOfs *  zoomStepReal * zoomDirection;
+        qreal deltaYOfs = renderYOfs * zoomStepReal * zoomDirection;
+
+
+        QPoint scrollPositionOld = QPoint(horizontalScrollBar()->value(), verticalScrollBar()->value());
+
+        horizontalScrollBar()->setPageStep(viewportWidth);
+        horizontalScrollBar()->setRange(0, hScrollRange);
+        verticalScrollBar()->setPageStep(viewportHeight);
+        verticalScrollBar()->setRange(0, vScrollRange);
+
+        if(!mousePosition.isNull()) //Adjust to cursor position
+        {
+            deltaMouseReal = mousePosition / zoomLevelOld + scrollPositionOld / zoomLevelOld;
+            deltaMouseDiff = deltaMouseReal * zoomLevel - deltaMouseReal * zoomLevelOld;
+
+            horizontalScrollBar()->setValue(qRound(scrollPositionOld.x() + deltaMouseDiff.x() - deltaXOfs));
+            verticalScrollBar()->setValue(qRound(scrollPositionOld.y() + deltaMouseDiff.y() - deltaYOfs));
+        }
+        else if(fitToWindow) //Fit to window or 50/50
+        {
+            horizontalScrollBar()->setValue(hScrollRange / 2);
+            verticalScrollBar()->setValue(vScrollRange / 2);
+        }
     }
-    if(this->renderHeight < height)
+    else //zoom mode is disabled
     {
-        this->renderYOfs = (height - this->renderHeight) / 2;
-        this->renderHeight = height;
+        this->renderWidth = this->width;
+        this->renderHeight = this->height;
+        this->renderXOfs = 0;
+        this->renderYOfs = 0;
+        if(this->renderWidth < viewportWidth)
+        {
+            this->renderXOfs = (viewportWidth - this->renderWidth) / 2;
+            this->renderWidth = viewportWidth;
+        }
+        if(this->renderHeight < viewportHeight)
+        {
+            this->renderYOfs = (viewportHeight - this->renderHeight) / 2;
+            this->renderHeight = viewportHeight;
+        }
+        //Update scroll bar information
+        this->horizontalScrollBar()->setPageStep(viewportWidth);
+        this->horizontalScrollBar()->setRange(0, this->renderWidth - viewportWidth);
+        this->verticalScrollBar()->setPageStep(viewportHeight);
+        this->verticalScrollBar()->setRange(0, this->renderHeight - viewportHeight);
     }
-    //Update scroll bar information
-    this->horizontalScrollBar()->setPageStep(width);
-    this->horizontalScrollBar()->setRange(0, this->renderWidth - width);
-    this->verticalScrollBar()->setPageStep(height);
-    this->verticalScrollBar()->setRange(0, this->renderHeight - height);
+}
+
+void DisassemblerGraphView::showEvent(QShowEvent* event)
+{
+    //before graph tab is shown for the first time the viewport has uninitialized width and height
+    if(!this->viewportReady)
+        this->viewportReady = true;
+
+    event->ignore();
 }
 
 void DisassemblerGraphView::resizeEvent(QResizeEvent* event)
@@ -124,7 +218,7 @@ void DisassemblerGraphView::resizeEvent(QResizeEvent* event)
     adjustSize(event->size().width(), event->size().height());
 }
 
-duint DisassemblerGraphView::get_cursor_pos()
+duint DisassemblerGraphView::get_cursor_pos() const
 {
     if(this->cur_instr == 0)
         return this->function;
@@ -158,6 +252,47 @@ void DisassemblerGraphView::copy_address()
     clipboard->setMimeData(&mime);
 }
 
+void DisassemblerGraphView::zoomIn(QPoint mousePosition)
+{
+    zoomLevelOld = zoomLevel;
+
+    if(zoomLevel == zoomMaximum)
+    {
+        return;
+    }
+    //unlike addition, multiplication (by 1/x, x<1) makes zooming more smooth
+    zoomLevel /= (1 - zoomStep * zoomBoost);
+
+    if(zoomLevel > zoomMaximum)
+    {
+        zoomLevel = zoomMaximum;
+    }
+    auto areaSize = viewport()->size();
+    adjustSize(areaSize.width(), areaSize.height(), mousePosition);
+    this->viewport()->update();
+}
+
+void DisassemblerGraphView::zoomOut(QPoint mousePosition)
+{
+    zoomLevelOld = zoomLevel;
+
+    if(zoomLevel == zoomMinimum)
+    {
+        return;
+    }
+    //unlike subtraction, multiplication makes zooming more smooth
+    zoomLevel *= (1 - zoomStep * zoomBoost);
+
+    if(zoomLevel < zoomMinimum)
+    {
+        zoomLevel = zoomMinimum;
+    }
+
+    auto areaSize = viewport()->size();
+    adjustSize(areaSize.width(), areaSize.height(), mousePosition);
+    this->viewport()->update();
+}
+
 void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int xofs, int yofs)
 {
     //Translate the painter
@@ -179,6 +314,16 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
             }
         }
 
+        duint pathTaken = 0;
+        if(blockSelected)
+        {
+            auto lastInstrAddr = block.block.instrs.back().addr;
+            pathTaken = DbgIsJumpGoingToExecute(lastInstrAddr) ? block.block.true_path : block.block.false_path;
+            // When there is only one destination true_path and false_path are not set
+            if(pathTaken == 0 && !block.block.exits.empty())
+                pathTaken = block.block.exits.front();
+        }
+
         //Ignore blocks that are not in view
         if(viewportRect.intersects(QRect(block.x + this->charWidth, block.y + this->charWidth,
                                          block.width - (2 * this->charWidth), block.height - (2 * this->charWidth))))
@@ -196,7 +341,7 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
 
             //Render node background
             p.setPen(graphNodeColor);
-            p.setBrush(disassemblyBackgroundColor);
+            p.setBrush(graphNodeBackgroundColor);
             p.drawRect(block.x + this->charWidth, block.y + this->charWidth,
                        block.width - (4 + 2 * this->charWidth), block.height - (4 + 2 * this->charWidth));
 
@@ -211,15 +356,14 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
                         auto selected = instr.addr == this->cur_instr;
                         auto traceCount = dbgfunctions->GetTraceRecordHitCount(instr.addr);
 
+                        QColor backgroundColor = disassemblyBackgroundColor;
                         if(selected && traceCount)
                         {
-                            p.fillRect(QRect(block.x + this->charWidth + 3, y, block.width - (10 + 2 * this->charWidth),
-                                             int(instr.text.lines.size()) * this->charHeight), disassemblyTracedSelectionColor);
+                            backgroundColor = disassemblyTracedSelectionColor;
                         }
                         else if(selected)
                         {
-                            p.fillRect(QRect(block.x + this->charWidth + 3, y, block.width - (10 + 2 * this->charWidth),
-                                             int(instr.text.lines.size()) * this->charHeight), disassemblySelectionColor);
+                            backgroundColor = disassemblySelectionColor;
                         }
                         else if(traceCount)
                         {
@@ -233,11 +377,25 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
                             if(disassemblyTracedColor.blue() > 160)
                                 colorDiff *= -1;
 
-                            p.fillRect(QRect(block.x + this->charWidth + 3, y, block.width - (10 + 2 * this->charWidth), int(instr.text.lines.size()) * this->charHeight),
-                                       QColor(disassemblyTracedColor.red(),
-                                              disassemblyTracedColor.green(),
-                                              std::max(0, std::min(256, disassemblyTracedColor.blue() + colorDiff))));
+                            backgroundColor = QColor(disassemblyTracedColor.red(),
+                                                     disassemblyTracedColor.green(),
+                                                     std::max(0, std::min(256, disassemblyTracedColor.blue() + colorDiff)));
                         }
+
+                        unsigned int linePreset;
+                        if(DbgGetAddressColorAt(instr.addr, &linePreset) && linePreset < mAddressColorPresets.size())
+                        {
+                            const QColor & color = mAddressColorPresets[linePreset];
+                            backgroundColor = QColor(
+                                                  (backgroundColor.red()   * (255 - color.alpha()) + color.red()   * color.alpha()) / 255,
+                                                  (backgroundColor.green() * (255 - color.alpha()) + color.green() * color.alpha()) / 255,
+                                                  (backgroundColor.blue()  * (255 - color.alpha()) + color.blue()  * color.alpha()) / 255,
+                                                  backgroundColor.alpha()
+                                              );
+                        }
+
+                        p.fillRect(QRect(block.x + this->charWidth + 3, y, block.width - (10 + 2 * this->charWidth),
+                                         int(instr.text.lines.size()) * this->charHeight), backgroundColor);
                     }
                     y += int(instr.text.lines.size()) * this->charHeight;
                 }
@@ -269,6 +427,7 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
                         QRectF bpRect(x - rectSize / 3.0, y + (this->charHeight - rectSize) / 2.0, rectSize, rectSize);
 
                         bool isbp = DbgGetBpxTypeAt(instr.addr) != bp_none;
+                        bool isbookmark = DbgGetBookmarkAt(instr.addr);
                         bool isbpdisabled = DbgIsBpDisabled(instr.addr);
                         bool iscip = instr.addr == mCip;
 
@@ -286,6 +445,20 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
 
                             p.fillRect(bpRect, isbp ? mBreakpointColor : mDisabledBreakpointColor);
                         }
+                        else if(isbookmark)
+                        {
+                            if(iscip)
+                            {
+                                // Left half is cip
+                                bpRect.setWidth(bpRect.width() / 2);
+                                p.fillRect(bpRect, mCipColor);
+
+                                // Right half is breakpoint
+                                bpRect.translate(bpRect.width(), 0);
+                            }
+
+                            p.fillRect(bpRect, mBookmarkBackgroundColor);
+                        }
                         else if(iscip)
                             p.fillRect(bpRect, mCipColor);
 
@@ -301,11 +474,21 @@ void DisassemblerGraphView::paintNormal(QPainter & p, QRect & viewportRect, int 
         {
             QPen pen(edge.color);
             if(blockSelected)
-                pen.setStyle(Qt::DashLine);
+            {
+                if(edge.dest != nullptr && edge.dest->block.entry == pathTaken)
+                {
+                    pen.setWidth(3);
+                }
+                else
+                {
+                    pen.setStyle(Qt::DashLine);
+                }
+            }
             p.setPen(pen);
             p.setBrush(edge.color);
             p.drawPolyline(edge.polyline);
             pen.setStyle(Qt::SolidLine);
+            pen.setWidth(1);
             p.setPen(pen);
             p.drawConvexPolygon(edge.arrow);
         }
@@ -421,11 +604,243 @@ void DisassemblerGraphView::paintOverview(QPainter & p, QRect & viewportRect, in
     }
 }
 
+void DisassemblerGraphView::paintZoom(QPainter & p, QRect & viewportRect, int xofs, int yofs)
+{
+    //Based on paintNormal and paintOverview (depending on zoom level)
+
+    auto dbgfunctions = DbgFunctions();
+
+    QPoint translation(this->renderXOfs - xofs, this->renderYOfs - yofs);
+    p.translate(translation);
+    p.scale(zoomLevel, zoomLevel);
+
+    //Adjust imaginary viewport rect at new zoom level
+    viewportRect.setWidth(viewportRect.width() / zoomLevel);
+    viewportRect.setHeight(viewportRect.height() / zoomLevel);
+    viewportRect.translate(-translation.x() / zoomLevel, -translation.y() / zoomLevel);
+
+    //Current block
+    duint cipBlock = 0;
+    auto found = currentBlockMap.find(mCip);
+    if(found != currentBlockMap.end())
+        cipBlock = found->second;
+
+    //Scaled pen
+    QPen pen;
+    qreal penWidth = 1 / zoomLevel;
+    pen.setColor(graphNodeColor);
+    pen.setWidthF(penWidth);
+
+    //Render each node
+    for(auto & blockIt : this->blocks)
+    {
+        DisassemblerBlock & block = blockIt.second;
+
+        bool blockSelected = false;
+        for(const Instr & instr : block.block.instrs)
+        {
+            if(instr.addr == this->cur_instr)
+            {
+                blockSelected = true;
+            }
+        }
+
+        //Ignore blocks that are not in view
+        if(viewportRect.intersects(QRect(block.x + this->charWidth, block.y + this->charWidth,
+                                         block.width - (2 * this->charWidth), block.height - (2 * this->charWidth))))
+        {
+            //Get block metadata
+            auto isCip = block.block.entry == cipBlock;
+            auto traceCount = dbgfunctions->GetTraceRecordHitCount(block.block.entry);
+
+            if(zoomLevel > zoomOverviewValue) //Normal mode
+            {
+                //Render shadow
+                p.setPen(QColor(0, 0, 0, 0));
+                if(isCip)
+                    p.setBrush(graphCurrentShadowColor);
+                else if(block.block.terminal)
+                    p.setBrush(retShadowColor);
+                else if(block.block.indirectcall)
+                    p.setBrush(indirectcallShadowColor);
+                else
+                    p.setBrush(QColor(0, 0, 0, 100));
+                p.drawRect(block.x + this->charWidth + 4, block.y + this->charWidth + 4,
+                           block.width - (4 + 2 * this->charWidth), block.height - (4 + 2 * this->charWidth));
+
+                //Node background
+                pen.setColor(graphNodeColor);
+                p.setPen(pen);
+                p.setBrush(graphNodeBackgroundColor);
+                p.drawRect(block.x + this->charWidth, block.y + this->charWidth,
+                           block.width - (4 + 2 * this->charWidth), block.height - (4 + 2 * this->charWidth));
+
+                //Print current instruction background
+                if(this->cur_instr != 0)
+                {
+                    int y = block.y + (2 * this->charWidth) + (int(block.block.header_text.lines.size()) * this->charHeight);
+                    for(Instr & instr : block.block.instrs)
+                    {
+                        if(y > viewportRect.y() - int(instr.text.lines.size()) * this->charHeight && y < viewportRect.bottom())
+                        {
+                            auto selected = instr.addr == this->cur_instr;
+                            auto traceCount = dbgfunctions->GetTraceRecordHitCount(instr.addr);
+
+                            QColor backgroundColor = disassemblyBackgroundColor;
+                            if(selected && traceCount)
+                            {
+                                backgroundColor = disassemblyTracedSelectionColor;
+                            }
+                            else if(selected)
+                            {
+                                backgroundColor = disassemblySelectionColor;
+                            }
+                            else if(traceCount)
+                            {
+                                // Color depending on how often a sequence of code is executed
+                                int exponent = 1;
+                                while(traceCount >>= 1) //log2(traceCount)
+                                    exponent++;
+                                int colorDiff = (exponent * exponent) / 2;
+
+                                // If the user has a light trace background color, substract
+                                if(disassemblyTracedColor.blue() > 160)
+                                    colorDiff *= -1;
+
+                                backgroundColor = QColor(disassemblyTracedColor.red(),
+                                                         disassemblyTracedColor.green(),
+                                                         std::max(0, std::min(256, disassemblyTracedColor.blue() + colorDiff)));
+                            }
+
+                            unsigned int linePreset;
+                            if(DbgGetAddressColorAt(instr.addr, &linePreset) && linePreset < mAddressColorPresets.size())
+                            {
+                                const QColor & color = mAddressColorPresets[linePreset];
+                                backgroundColor = QColor(
+                                                      (backgroundColor.red()   * (255 - color.alpha()) + color.red()   * color.alpha()) / 255,
+                                                      (backgroundColor.green() * (255 - color.alpha()) + color.green() * color.alpha()) / 255,
+                                                      (backgroundColor.blue()  * (255 - color.alpha()) + color.blue()  * color.alpha()) / 255,
+                                                      backgroundColor.alpha()
+                                                  );
+                            }
+
+                            p.fillRect(QRect(block.x + this->charWidth + 3, y, block.width - (10 + 2 * this->charWidth),
+                                             int(instr.text.lines.size()) * this->charHeight), backgroundColor);
+                        }
+                        y += int(instr.text.lines.size()) * this->charHeight;
+                    }
+                }
+
+                //Render node text
+                auto x = block.x + (2 * this->charWidth);
+                auto y = block.y + (2 * this->charWidth);
+                for(auto & line : block.block.header_text.lines)
+                {
+                    if(y > viewportRect.y() - this->charHeight && y < viewportRect.bottom())
+                    {
+                        RichTextPainter::paintRichText(&p, x, y, block.width, this->charHeight, 0, line, mFontMetrics);
+                    }
+                    y += this->charHeight;
+                }
+
+                for(Instr & instr : block.block.instrs)
+                {
+                    for(auto & line : instr.text.lines)
+                    {
+                        if(y > viewportRect.y() - this->charHeight && y < viewportRect.bottom())
+                        {
+                            int rectSize = qRound(this->charWidth);
+                            if(rectSize % 2)
+                                rectSize++;
+
+                            // Assume charWidth <= charHeight
+                            QRectF bpRect(x - rectSize / 3.0, y + (this->charHeight - rectSize) / 2.0, rectSize, rectSize);
+
+                            bool isbp = DbgGetBpxTypeAt(instr.addr) != bp_none;
+                            bool isbpdisabled = DbgIsBpDisabled(instr.addr);
+                            bool iscip = instr.addr == mCip;
+
+                            if(isbp || isbpdisabled)
+                            {
+                                if(iscip)
+                                {
+                                    // Left half is cip
+                                    bpRect.setWidth(bpRect.width() / 2);
+                                    p.fillRect(bpRect, mCipColor);
+
+                                    // Right half is breakpoint
+                                    bpRect.translate(bpRect.width(), 0);
+                                }
+
+                                p.fillRect(bpRect, isbp ? mBreakpointColor : mDisabledBreakpointColor);
+                            }
+                            else if(iscip)
+                                p.fillRect(bpRect, mCipColor);
+
+                            RichTextPainter::paintRichText(&p, x + this->charWidth, y, block.width - this->charWidth, this->charHeight, 0, line, mFontMetrics);
+                        }
+                        y += this->charHeight;
+                    }
+                }
+
+            }
+            else //Overview mode
+            {
+                pen.setColor(graphNodeColor);
+                p.setPen(pen);
+                if(isCip)
+                    p.setBrush(graphCurrentShadowColor);
+                else if(traceCount)
+                {
+                    // Color depending on how often a sequence of code is executed
+                    int exponent = 1;
+                    while(traceCount >>= 1) //log2(traceCount)
+                        exponent++;
+                    int colorDiff = (exponent * exponent) / 2;
+
+                    // If the user has a light trace background color, substract
+                    if(disassemblyTracedColor.blue() > 160)
+                        colorDiff *= -1;
+
+                    p.setBrush(QColor(disassemblyTracedColor.red(),
+                                      disassemblyTracedColor.green(),
+                                      std::max(0, std::min(256, disassemblyTracedColor.blue() + colorDiff))));
+                }
+                else if(block.block.terminal)
+                    p.setBrush(retShadowColor);
+                else if(block.block.indirectcall)
+                    p.setBrush(indirectcallShadowColor);
+                else
+                    p.setBrush(graphNodeBackgroundColor);
+                p.drawRect(block.x + this->charWidth, block.y + this->charWidth,
+                           block.width - (4 + 2 * this->charWidth), block.height - (4 + 2 * this->charWidth));
+            }
+        }
+        // Render edges
+        for(DisassemblerEdge & edge : block.edges)
+        {
+            pen.setWidthF(penWidth);
+            pen.setColor(edge.color);
+            p.setPen(pen);
+
+            if(blockSelected)
+                pen.setStyle(Qt::DashLine);
+            p.setPen(pen);
+            p.setBrush(edge.color);
+            p.drawPolyline(edge.polyline);
+            pen.setStyle(Qt::SolidLine);
+            p.setPen(pen);
+            p.drawConvexPolygon(edge.arrow);
+        }
+    }
+}
+
 void DisassemblerGraphView::paintEvent(QPaintEvent* event)
 {
     Q_UNUSED(event);
     QPainter p(this->viewport());
     p.setFont(this->font());
+    p.setLayoutDirection(Qt::LayoutDirectionAuto);
 
     int xofs = this->horizontalScrollBar()->value();
     int yofs = this->verticalScrollBar()->value();
@@ -443,45 +858,82 @@ void DisassemblerGraphView::paintEvent(QPaintEvent* event)
         return;
     }
 
-    if(drawOverview)
-        paintOverview(p, viewportRect, xofs, yofs);
-    else
-        paintNormal(p, viewportRect, xofs, yofs);
-
-    if(saveGraph)
+    if(!graphZoomMode)
     {
-        saveGraph = false;
-        QString path = QFileDialog::getSaveFileName(this, tr("Save as image"), "", tr("PNG file (*.png);;BMP file (*.bmp)"));
-        if(path.isEmpty())
-            return;
+        if(drawOverview)
+            paintOverview(p, viewportRect, xofs, yofs);
+        else
+            paintNormal(p, viewportRect, xofs, yofs);
+    }
+    else
+    {
+        paintZoom(p, viewportRect, xofs, yofs);
+    }
 
-        // expand to full render Rectangle
-        this->viewport()->resize(this->renderWidth, this->renderHeight);//OK
-
-        //save viewport to image
-        QRect completeRenderRect = QRect(0, 0, this->renderWidth, this->renderHeight);
-        QImage img(completeRenderRect.size(), QImage::Format_ARGB32);
-        QPainter painter(&img);
-        this->viewport()->render(&painter);
-        img.save(path);
-
-        //restore changes made to viewport for full render saving
-        this->viewport()->resize(this->viewport()->width(), this->viewport()->height());
+    // while selecting a token to highlight, draw a thin 2px red border around the viewport
+    if(mHighlightingModeEnabled)
+    {
+        QPen pen(Qt::red);
+        pen.setWidth(2);
+        p.setPen(pen);
+        p.setBrush(Qt::NoBrush); // don't fill the background
+        QRect viewportRect = this->viewport()->rect();
+        viewportRect.adjust(1, 1, -1, -1);
+        p.drawRect(viewportRect);
     }
 }
 
-bool DisassemblerGraphView::isMouseEventInBlock(QMouseEvent* event)
+void DisassemblerGraphView::wheelEvent(QWheelEvent* event)
+{
+    if(!DbgIsDebugging())
+        return;
+
+    if(event->modifiers() & Qt::ControlModifier && graphZoomMode)
+    {
+        QPoint numDegrees = event->angleDelta() / 8;
+        QPoint numSteps = numDegrees / 15;
+        QPoint mousePosition = event->pos();
+
+        zoomBoost = 1;
+        //Speed up zooming on large graphs by Ctrl+Shift
+        if(event->modifiers() & Qt::ShiftModifier)
+            zoomBoost = 2;
+
+        if(numSteps.y() > 0)
+        {
+            zoomDirection = 1;
+            zoomIn(mousePosition);
+        }
+        else if(numSteps.y() < 0)
+        {
+            zoomDirection = -1;
+            zoomOut(mousePosition);
+        }
+
+        event->accept();
+    }
+    else if(event->modifiers() == Qt::ControlModifier)
+    {
+        Config()->zoomFont("Disassembly", event);
+    }
+    else
+    {
+        QAbstractScrollArea::wheelEvent(event);
+    }
+}
+
+bool DisassemblerGraphView::isMouseEventInBlock(QMouseEvent* event) const
 {
     //Convert coordinates to system used in blocks
     int xofs = this->horizontalScrollBar()->value();
     int yofs = this->verticalScrollBar()->value();
-    int x = event->x() + xofs - this->renderXOfs;
-    int y = event->y() + yofs - this->renderYOfs;
+    int x = (event->x() + xofs - this->renderXOfs) / zoomLevel;
+    int y = (event->y() + yofs - this->renderYOfs) / zoomLevel;
 
     // Check each block for hits
     for(auto & blockIt : this->blocks)
     {
-        DisassemblerBlock & block = blockIt.second;
+        auto & block = blockIt.second;
         //Compute coordinate relative to text area in block
         int blockx = x - (block.x + (2 * this->charWidth));
         int blocky = y - (block.y + (2 * this->charWidth));
@@ -495,18 +947,18 @@ bool DisassemblerGraphView::isMouseEventInBlock(QMouseEvent* event)
     return false;
 }
 
-duint DisassemblerGraphView::getInstrForMouseEvent(QMouseEvent* event)
+duint DisassemblerGraphView::getInstrForMouseEvent(QMouseEvent* event) const
 {
     //Convert coordinates to system used in blocks
     int xofs = this->horizontalScrollBar()->value();
     int yofs = this->verticalScrollBar()->value();
-    int x = event->x() + xofs - this->renderXOfs;
-    int y = event->y() + yofs - this->renderYOfs;
+    int x = (event->x() + xofs - this->renderXOfs) / zoomLevel;
+    int y = (event->y() + yofs - this->renderYOfs) / zoomLevel;
 
     //Check each block for hits
     for(auto & blockIt : this->blocks)
     {
-        DisassemblerBlock & block = blockIt.second;
+        auto & block = blockIt.second;
         //Compute coordinate relative to text area in block
         int blockx = x - (block.x + (2 * this->charWidth));
         int blocky = y - (block.y + (2 * this->charWidth));
@@ -521,7 +973,7 @@ duint DisassemblerGraphView::getInstrForMouseEvent(QMouseEvent* event)
         int cur_row = int(block.block.header_text.lines.size());
         if(row < cur_row)
             return block.block.entry;
-        for(Instr & instr : block.block.instrs)
+        for(auto & instr : block.block.instrs)
         {
             if(row < cur_row + int(instr.text.lines.size()))
                 return instr.addr;
@@ -531,19 +983,18 @@ duint DisassemblerGraphView::getInstrForMouseEvent(QMouseEvent* event)
     return 0;
 }
 
-bool DisassemblerGraphView::getTokenForMouseEvent(QMouseEvent* event, Token & tokenOut)
+bool DisassemblerGraphView::getTokenForMouseEvent(QMouseEvent* event, ZydisTokenizer::SingleToken & tokenOut) const
 {
-    /* TODO
     //Convert coordinates to system used in blocks
     int xofs = this->horizontalScrollBar()->value();
     int yofs = this->verticalScrollBar()->value();
-    int x = event->x() + xofs - this->renderXOfs;
-    int y = event->y() + yofs - this->renderYOfs;
+    int x = (event->x() + xofs - this->renderXOfs) / zoomLevel;
+    int y = (event->y() + yofs - this->renderYOfs) / zoomLevel;
 
     //Check each block for hits
     for(auto & blockIt : this->blocks)
     {
-        DisassemblerBlock & block = blockIt.second;
+        auto & block = blockIt.second;
         //Compute coordinate relative to text area in block
         int blockx = x - (block.x + (2 * this->charWidth));
         int blocky = y - (block.y + (2 * this->charWidth));
@@ -555,63 +1006,80 @@ bool DisassemblerGraphView::getTokenForMouseEvent(QMouseEvent* event, Token & to
         //Compute row and column within text
         int col = int(blockx / this->charWidth);
         int row = int(blocky / this->charHeight);
+
         //Check tokens to see if one was clicked
-        int cur_row = 0;
-        for(auto & line : block.block.header_text.tokens)
+        int selectedCodeRow = row - (int)block.block.header_text.lines.size();
+        if(selectedCodeRow < 0)
+            return false; // skip the header
+
+        int rowIndex = 0;
+        for(auto & instr : block.block.instrs)
         {
-            if(cur_row == row)
+            auto lineCount = (int)instr.text.lines.size();
+
+            if(rowIndex + lineCount > selectedCodeRow)
             {
-                for(Token & token : line)
+                // instruction found, try to get the row and precise token from it
+
+                size_t instrRow = selectedCodeRow - rowIndex;
+                if(instrRow < instr.text.lineTokens.size())
                 {
-                    if((col >= token.start) && (col < (token.start + token.length)))
+                    auto & instrToken = instr.text.lineTokens.at(instrRow);
+                    int x = 1 + instrToken.x; // skip the breakpoint/CIP mark and potential RVA prefix
+
+                    for(auto & token : instrToken.tokens)
                     {
-                        //Clicked on a token
-                        tokenOut = token;
-                        return true;
-                    }
-                }
-            }
-            cur_row += 1;
-        }
-        for(Instr & instr : block.block.instrs)
-        {
-            for(auto & line : instr.text.tokens)
-            {
-                if(cur_row == row)
-                {
-                    for(Token & token : line)
-                    {
-                        if((col >= token.start) && (col < (token.start + token.length)))
+                        auto tokenLength = token.text.size();
+                        if(col >= x && col < x + tokenLength)
                         {
-                            //Clicked on a token
                             tokenOut = token;
                             return true;
                         }
+                        x += tokenLength;
                     }
                 }
-                cur_row += 1;
+
+                return false; // selected area doesn't have associated tokens
             }
+
+            rowIndex += lineCount;
         }
-    }*/
+    }
+
     return false;
 }
 
 bool DisassemblerGraphView::find_instr(duint addr, Instr & instrOut)
 {
     for(auto & blockIt : this->blocks)
+    {
         for(Instr & instr : blockIt.second.block.instrs)
+        {
             if(instr.addr == addr)
             {
                 instrOut = instr;
                 return true;
             }
+        }
+    }
     return false;
 }
 
 void DisassemblerGraphView::mousePressEvent(QMouseEvent* event)
 {
-    if(!DbgIsDebugging())
+    if(!DbgIsDebugging() || !this->ready)
         return;
+
+    bool inBlock = this->isMouseEventInBlock(event);
+
+    //Save click state for actions that need to maintain cursor position and can be triggered whether via menu or by key
+    //TODO: transfer this to setupContextMenu() somehow
+    if(event->button() == Qt::RightButton)
+    {
+        this->lastRightClickPosition.pos = event->pos();
+        this->lastRightClickPosition.inBlock = inBlock;
+    }
+
     if(drawOverview)
     {
         if(event->button() == Qt::LeftButton)
@@ -629,50 +1097,87 @@ void DisassemblerGraphView::mousePressEvent(QMouseEvent* event)
         }
         else if(event->button() == Qt::RightButton)
         {
-            QMenu wMenu(this);
-            mMenuBuilder->build(&wMenu);
-            wMenu.exec(event->globalPos()); //execute context menu
+            QMenu menu(this);
+            mMenuBuilder->build(&menu);
+            menu.exec(event->globalPos()); //execute context menu
         }
     }
-    else if((event->button() == Qt::LeftButton || event->button() == Qt::RightButton) && this->isMouseEventInBlock(event))
+    else if(event->button() & (Qt::LeftButton | Qt::RightButton))
     {
-        //Check for click on a token and highlight it
-        Token token;
-        delete this->highlight_token;
-        if(this->getTokenForMouseEvent(event, token))
-            this->highlight_token = HighlightToken::fromToken(token);
+        // the highlighting behaviour mostly mimics that of CPUDisassembly
+        auto oldHighlightToken = mHighlightToken;
+        if((event->button() == Qt::RightButton || inBlock) && mHighlightingModeEnabled)
+            mHighlightToken = ZydisTokenizer::SingleToken();
+        bool overrideCtxMenu = mHighlightingModeEnabled; // "intercept" the standard ctx menu
+
+        if(inBlock)
+        {
+            //Check for click on a token and highlight it
+            ZydisTokenizer::SingleToken currentToken;
+            if(this->getTokenForMouseEvent(event, currentToken))
+            {
+                bool isHighlightable = ZydisTokenizer::IsHighlightableToken(currentToken);
+
+                if(isHighlightable && (mPermanentHighlightingMode || mHighlightingModeEnabled))
+                {
+                    bool isEqual = ZydisTokenizer::TokenEquals(&oldHighlightToken, &currentToken);
+                    if(isEqual && event->button() == Qt::LeftButton)
+                        // on LMB, deselect an already highlighted token
+                        mHighlightToken = ZydisTokenizer::SingleToken();
+                    else
+                        mHighlightToken = currentToken;
+                }
+            }
+
+            //Update current instruction when the highlighting mode is off
+            duint instr = this->getInstrForMouseEvent(event);
+            if(instr != 0 && !mHighlightingModeEnabled)
+            {
+                this->cur_instr = instr;
+                emit selectionChanged(instr);
+            }
+
+            this->viewport()->update();
+        }
+
+        if(event->button() == Qt::LeftButton && !inBlock)
+        {
+            //Left click outside any block, enter scrolling mode
+            this->scroll_base_x = event->x();
+            this->scroll_base_y = event->y();
+            this->scroll_mode = true;
+            this->setCursor(Qt::ClosedHandCursor);
+            this->viewport()->grabMouse();
+        }
         else
-            this->highlight_token = nullptr;
+        {
+            // preserve the Highlighting mode only when scrolling with LMB
+            mHighlightingModeEnabled = false;
+        }
 
-        //Update current instruction
-        duint instr = this->getInstrForMouseEvent(event);
-        if(instr != 0)
-            this->cur_instr = instr;
-
-        this->viewport()->update();
+        // if the highlighting has changed, show it on the current graph
+        if(!ZydisTokenizer::TokenEquals(&oldHighlightToken, &mHighlightToken))
+            for(auto & blockIt : this->blocks)
+                for(auto & instr : blockIt.second.block.instrs)
+                    instr.text.updateHighlighting(mHighlightToken,
+                                                  mInstructionHighlightColor,
+                                                  mInstructionHighlightBackgroundColor);
 
         if(event->button() == Qt::RightButton)
         {
-            QMenu wMenu(this);
-            mMenuBuilder->build(&wMenu);
-            wMenu.exec(event->globalPos()); //execute context menu
+            if(overrideCtxMenu && !mHighlightToken.text.isEmpty())
+            {
+                // show the "copy highlighted token" context menu
+                QMenu menu(this);
+                mHighlightMenuBuilder->build(&menu);
+                menu.exec(event->globalPos());
+                lastRightClickPosition.pos = {};
+            }
+            else if(!overrideCtxMenu)
+            {
+                showContextMenu(event);
+            }
         }
-    }
-    else if(event->button() == Qt::LeftButton)
-    {
-        //Left click outside any block, enter scrolling mode
-        this->scroll_base_x = event->x();
-        this->scroll_base_y = event->y();
-        this->scroll_mode = true;
-        this->setCursor(Qt::ClosedHandCursor);
-        this->viewport()->grabMouse();
-    }
-    else if(event->button() == Qt::RightButton)
-    {
-        //Right click outside of block
-        QMenu wMenu(this);
-        mMenuBuilder->build(&wMenu);
-        wMenu.exec(event->globalPos()); //execute context menu
     }
 }
 
@@ -696,6 +1201,11 @@ void DisassemblerGraphView::mouseMoveEvent(QMouseEvent* event)
 
 void DisassemblerGraphView::mouseReleaseEvent(QMouseEvent* event)
 {
+    // Bring the user back to disassembly if the user is stuck in an empty graph view (Alt+G)
+    if((!this->ready || !DbgIsDebugging()) && (event->button() == Qt::LeftButton || event->button() == Qt::BackButton))
+        GuiFocusView(GUI_DISASSEMBLY);
+    this->viewport()->update();
+
     if(event->button() == Qt::ForwardButton)
         gotoNextSlot();
     else if(event->button() == Qt::BackButton)
@@ -718,7 +1228,7 @@ void DisassemblerGraphView::mouseDoubleClickEvent(QMouseEvent* event)
     {
         toggleOverviewSlot();
     }
-    else
+    else if(!graphZoomMode || (zoomLevel > zoomOverviewValue))
     {
         duint instr = this->getInstrForMouseEvent(event);
 
@@ -726,7 +1236,7 @@ void DisassemblerGraphView::mouseDoubleClickEvent(QMouseEvent* event)
         if(!mHistoryLock)
             mHistory.addVaToHistory(instr);
 
-        DbgCmdExec(QString("graph dis.branchdest(%1), silent").arg(ToPtrString(instr)).toUtf8().constData());
+        DbgCmdExec(QString("graph dis.branchdest(%1), silent").arg(ToPtrString(instr)));
     }
 }
 
@@ -840,7 +1350,7 @@ void DisassemblerGraphView::computeGraphLayout(DisassemblerBlock & block)
     block.row_count = row_count;
 }
 
-bool DisassemblerGraphView::isEdgeMarked(EdgesVector & edges, int row, int col, int index)
+bool DisassemblerGraphView::isEdgeMarked(EdgesVector & edges, int row, int col, int index) const
 {
     if(index >= int(edges[row][col].size()))
         return false;
@@ -1059,6 +1569,11 @@ void DisassemblerGraphView::renderFunction(Function & func)
 
     //Create render nodes
     this->blocks.clear();
+    if(func.entry == 0)
+    {
+        this->ready = false;
+        return;
+    }
     for(Block & block : func.blocks)
     {
         this->blocks[block.entry] = DisassemblerBlock(block);
@@ -1351,7 +1866,7 @@ void DisassemblerGraphView::renderFunction(Function & func)
             }
 
             auto new_pt = QPoint(last_pt.x(), edge.dest->y + this->charWidth - 1);
-            pts.push_back(new_pt);
+            pts.push_back(QPoint(new_pt.x(), new_pt.y() - 6));
             edge.polyline = pts;
 
             pts.clear();
@@ -1364,7 +1879,21 @@ void DisassemblerGraphView::renderFunction(Function & func)
     //puts("Precompute coordinates for edges");
 
     //Adjust scroll bars for new size
-    auto areaSize = this->viewport()->size();
+    QSize areaSize;
+    if(this->viewportReady)
+    {
+        areaSize = this->viewport()->size();
+    }
+    else
+    {
+        //before graph tab is shown for the first time the viewport is kind of 98x28 so setting the parent size almost fixes this problem
+        areaSize = this->parentWidget()->size() - QSize(20, 20);
+    }
+
+    qreal sx = qreal(areaSize.width()) / qreal(this->width);
+    qreal sy = qreal(areaSize.height()) / qreal(this->height);
+    zoomMinimum = qMin(qMin(sx, sy) * (1 - zoomStep), 0.05); //if graph is very lagre
+
     this->adjustSize(areaSize.width(), areaSize.height());
     puts("Adjust scroll bars for new size");
 
@@ -1406,13 +1935,25 @@ void DisassemblerGraphView::show_cur_instr(bool force)
                 int xofs = this->horizontalScrollBar()->value();
                 int yofs = this->verticalScrollBar()->value();
                 QRect viewportRect = this->viewport()->rect();
+
+                if(!viewportReady)
+                {
+                    //before being shown for the first time viewport is kind of 98x28 so setting the parent size almost fixes this problem
+                    viewportRect.setSize(this->parentWidget()->size() - QSize(20, 20));
+                }
+
                 QPoint translation(this->renderXOfs - xofs, this->renderYOfs - yofs);
-                viewportRect.translate(-translation.x(), -translation.y());
+
+                //Adjust scaled viewport
+                viewportRect.setWidth(viewportRect.width() / zoomLevel);
+                viewportRect.setHeight(viewportRect.height() / zoomLevel);
+                viewportRect.translate(-translation.x() / zoomLevel, -translation.y() / zoomLevel);
+
                 if(force || !viewportRect.contains(QRect(block.x + this->charWidth, block.y + this->charWidth,
                                                    block.width - (2 * this->charWidth), block.height - (2 * this->charWidth))))
                 {
-                    auto x = block.x + int(block.width / 2);
-                    auto y = block.y + (2 * this->charWidth) + int((row + 0.5) * this->charHeight);
+                    auto x = (block.x + int(block.width / 2)) * zoomLevel;
+                    auto y = (block.y + (2 * this->charWidth) + int((row + 0.5) * this->charHeight)) * zoomLevel;
                     this->horizontalScrollBar()->setValue(x + this->renderXOfs -
                                                           int(this->horizontalScrollBar()->pageStep() / 2));
                     this->verticalScrollBar()->setValue(y + this->renderYOfs -
@@ -1444,6 +1985,7 @@ bool DisassemblerGraphView::navigate(duint addr)
                 this->cur_instr = instr.addr;
                 this->show_cur_instr();
                 this->viewport()->update();
+                emit selectionChanged(addr);
                 return true;
             }
             row += int(instr.text.lines.size());
@@ -1456,10 +1998,10 @@ bool DisassemblerGraphView::navigate(duint addr)
     {
         this->function = func;
         this->cur_instr = instr;
-        this->highlight_token = nullptr;
         this->ready = false;
         this->desired_pos = nullptr;
         this->viewport()->update();
+        emit selectionChanged(addr);
         return true;
     }
 
@@ -1489,11 +2031,27 @@ void DisassemblerGraphView::setGraphLayout(DisassemblerGraphView::LayoutType lay
 void DisassemblerGraphView::tokenizerConfigUpdatedSlot()
 {
     disasm.UpdateConfig();
-    loadCurrentGraph();
+    mPermanentHighlightingMode = ConfigBool("Disassembler", "PermanentHighlightingMode");
+    loadCurrentGraphSlot();
 }
 
-void DisassemblerGraphView::loadCurrentGraph()
+void DisassemblerGraphView::loadCurrentGraphSlot()
 {
+    if(ConfigBool("Gui", "GraphZoomMode"))
+    {
+        graphZoomMode = true;
+        drawOverview = false;
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    }
+    else
+    {
+        graphZoomMode = false;
+        zoomLevel = 1;
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    }
+
     bool showGraphRva = ConfigBool("Gui", "ShowGraphRva");
     Analysis anal;
     anal.entry = currentGraph.entryPoint;
@@ -1513,7 +2071,11 @@ void DisassemblerGraphView::loadCurrentGraph()
                 block.true_path = node.brtrue;
                 block.terminal = node.terminal;
                 block.indirectcall = node.indirectcall;
-                block.header_text = Text(getSymbolicName(block.entry), mLabelColor, mLabelBackgroundColor);
+
+                auto headerRich = Text::makeRich(getSymbolicName(block.entry), mLabelColor, mLabelBackgroundColor);
+                block.header_text = Text();
+                block.header_text.addLine({headerRich}, {});
+
                 {
                     Instr instr;
                     for(const BridgeCFInstruction & nodeInstr : node.instrs)
@@ -1522,18 +2084,16 @@ void DisassemblerGraphView::loadCurrentGraph()
                         currentBlockMap[addr] = block.entry;
                         Instruction_t instrTok = disasm.DisassembleAt((byte_t*)nodeInstr.data, sizeof(nodeInstr.data), 0, addr, false);
                         RichTextPainter::List richText;
-                        CapstoneTokenizer::TokenToRichText(instrTok.tokens, richText, 0);
+                        auto zydisTokens = instrTok.tokens;
+                        ZydisTokenizer::TokenToRichText(zydisTokens, richText, nullptr);
 
                         // add rva to node instruction text
                         if(showGraphRva)
                         {
-                            RichTextPainter::CustomRichText_t rvaText;
-                            rvaText.highlight = false;
-                            rvaText.textColor = mAddressColor;
-                            rvaText.textBackground = mAddressBackgroundColor;
-                            rvaText.text = QString().number(instrTok.rva, 16).toUpper().trimmed() + "  ";
-                            rvaText.flags = rvaText.textBackground.alpha() ? RichTextPainter::FlagAll : RichTextPainter::FlagColor;
-                            richText.insert(richText.begin(), rvaText);
+                            QString rvaText = QString().number(instrTok.rva, 16).toUpper().trimmed() + "  ";
+                            auto rvaRich = Text::makeRich(rvaText, mAddressColor, mAddressBackgroundColor);
+                            richText.insert(richText.begin(), rvaRich);
+                            zydisTokens.x += rvaText.length(); // pad tokens for the highlighting mode
                         }
 
                         auto size = instrTok.length;
@@ -1545,7 +2105,7 @@ void DisassemblerGraphView::loadCurrentGraph()
                         QString comment;
                         bool autoComment = false;
                         RichTextPainter::CustomRichText_t commentText;
-                        commentText.highlight = false;
+                        commentText.underline = false;
                         char label[MAX_LABEL_SIZE] = "";
                         if(GetCommentFormat(addr, comment, &autoComment))
                         {
@@ -1572,13 +2132,15 @@ void DisassemblerGraphView::loadCurrentGraph()
                         if(commentText.text.length())
                         {
                             RichTextPainter::CustomRichText_t spaceText;
-                            spaceText.highlight = false;
+                            spaceText.underline = false;
                             spaceText.flags = RichTextPainter::FlagNone;
                             spaceText.text = " ";
                             richText.push_back(spaceText);
                             richText.push_back(commentText);
                         }
-                        instr.text = Text(richText);
+                        instr.text = Text();
+                        instr.text.addLine(richText, zydisTokens);
+                        instr.text.updateHighlighting(mHighlightToken, mInstructionHighlightColor, mInstructionHighlightBackgroundColor);
 
                         //The summary contains calls, rets, user comments and string references
                         if(!onlySummary ||
@@ -1608,7 +2170,7 @@ void DisassemblerGraphView::loadGraphSlot(BridgeCFGraphList* graphList, duint ad
         auto message = tr("The graph you are trying to render has a large number of nodes (%1). This can cause x64dbg to hang or crash. It is recommended to save your data before you continue.\n\nDo you want to continue rendering this graph?").arg(nodeCount);
         if(QMessageBox::question(this, title, message, QMessageBox::Yes, QMessageBox::No | QMessageBox::Default) == QMessageBox::No)
         {
-            Bridge::getBridge()->setResult(0);
+            Bridge::getBridge()->setResult(BridgeResult::LoadGraph, 0);
             return;
         }
     }
@@ -1617,62 +2179,101 @@ void DisassemblerGraphView::loadGraphSlot(BridgeCFGraphList* graphList, duint ad
     currentBlockMap.clear();
     this->cur_instr = addr ? addr : this->function;
     this->forceCenter = true;
-    loadCurrentGraph();
-    Bridge::getBridge()->setResult(1);
+    loadCurrentGraphSlot();
+    Bridge::getBridge()->setResult(BridgeResult::LoadGraph, 1);
 }
 
 void DisassemblerGraphView::graphAtSlot(duint addr)
 {
-    Bridge::getBridge()->setResult(this->navigate(addr) ? this->currentGraph.entryPoint : 0);
+    Bridge::getBridge()->setResult(BridgeResult::GraphAt, this->navigate(addr) ? this->currentGraph.entryPoint : 0);
 }
 
 void DisassemblerGraphView::updateGraphSlot()
 {
+    if(!DbgIsDebugging())
+    {
+        //happens mostly when debugging process has been terminated
+        this->ready = false;
+        zoomLevel = 1;
+        zoomLevelOld = 1;
+    }
+
+    loadCurrentGraphSlot();
     this->viewport()->update();
 }
 
-void DisassemblerGraphView::addReferenceAction(QMenu* menu, duint addr)
+void DisassemblerGraphView::addReferenceAction(QMenu* menu, duint addr, const QString & description)
 {
+    if(!DbgMemIsValidReadPtr(addr))
+        return;
+    auto addrText = ToPtrString(addr);
+    for(QAction* action : menu->actions())
+        if(action->data() == addrText)
+            return;
     QAction* action = new QAction(menu);
-    action->setData(ToPtrString(addr));
-    action->setText(getSymbolicName(addr));
+    action->setFont(font());
+    action->setData(addrText);
+    if(description.isEmpty())
+        action->setText(getSymbolicName(addr));
+    else
+        action->setText(description);
     connect(action, SIGNAL(triggered()), this, SLOT(followActionSlot()));
     menu->addAction(action);
 }
 
+duint DisassemblerGraphView::zoomActionHelper()
+{
+    if(!graphZoomMode || graphZoomMode && lastRightClickPosition.pos.isNull()) //old mode or zoom mode + shurtcut
+        return cur_instr;
+    else if(graphZoomMode && !(lastRightClickPosition.inBlock && zoomLevel > zoomOverviewValue)) //out of block or too small zoom value
+        return 0;
+    else
+        return cur_instr;
+}
+
 void DisassemblerGraphView::setupContextMenu()
 {
-    mMenuBuilder = new MenuBuilder(this, [](QMenu*)
-    {
-        return DbgIsDebugging();
-    });
+    /* Unlike old style menu, the new one now depends on zoom level and cursor position.
+     * There are several options for how menu will look like. This makes interaction more clear and predictable.
+     * E.g clicking outside of block (especially at large zoom level) will set breakpoint menu hidden
+     * as well as any action that needs text to be visible will also be hidden.
+     * Notice: keyboard shortcuts still work - this implies that the user understands what they are doing. */
 
-    mMenuBuilder->addAction(makeShortcutAction(DIcon(QString("processor%1.png").arg(ArchValue("32", "64"))), tr("Follow in &Disassembler"), SLOT(followDisassemblerSlot()), "ActionGraphFollowDisassembler"), [this](QMenu*)
+    mMenuBuilder = new MenuBuilder(this, [this](QMenu*)
     {
-        return this->cur_instr != 0;
+        return DbgIsDebugging() && this->ready;
     });
+    mCommonActions = new CommonActions(this, getActionHelperFuncs(), [this]()
+    {
+        return zoomActionHelper();
+    });
+    auto zoomActionHelperNonZero = [this](QMenu*)
+    {
+        return zoomActionHelper() != 0;
+    };
+    mMenuBuilder->addAction(makeShortcutAction(DIcon(ArchValue("processor32", "processor64")), tr("Follow in &Disassembler"), SLOT(followDisassemblySlot()), "ActionGraph"), zoomActionHelperNonZero);
     mMenuBuilder->addSeparator();
 
-    auto breakpointMenu = new BreakpointMenu(this, getActionHelperFuncs(), [this]()
-    {
-        return cur_instr;
-    });
-    breakpointMenu->build(mMenuBuilder);
-    mMenuBuilder->addAction(makeShortcutAction(DIcon("comment.png"), tr("&Comment"), SLOT(setCommentSlot()), "ActionSetComment"));
-    mMenuBuilder->addAction(makeShortcutAction(DIcon("label.png"), tr("&Label"), SLOT(setLabelSlot()), "ActionSetLabel"));
+    mCommonActions->build(mMenuBuilder, CommonActions::ActionBreakpoint | CommonActions::ActionMemoryMap | CommonActions::ActionBookmark | CommonActions::ActionLabel |
+                          CommonActions::ActionComment | CommonActions::ActionNewOrigin | CommonActions::ActionNewThread);
+
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("xrefs"), tr("Xrefs..."), SLOT(xrefSlot()), "ActionXrefs"), zoomActionHelperNonZero);
+
     MenuBuilder* gotoMenu = new MenuBuilder(this);
-    gotoMenu->addAction(makeShortcutAction(DIcon("geolocation-goto.png"), tr("Expression"), SLOT(gotoExpressionSlot()), "ActionGotoExpression"));
-    gotoMenu->addAction(makeShortcutAction(DIcon("cbp.png"), tr("Origin"), SLOT(gotoOriginSlot()), "ActionGotoOrigin"));
-    gotoMenu->addAction(makeShortcutAction(DIcon("previous.png"), tr("Previous"), SLOT(gotoPreviousSlot()), "ActionGotoPrevious"), [this](QMenu*)
+    gotoMenu->addAction(makeShortcutAction(DIcon("geolocation-goto"), tr("Expression"), SLOT(gotoExpressionSlot()), "ActionGotoExpression"));
+    gotoMenu->addAction(makeShortcutAction(DIcon("cbp"), ArchValue("EIP", "RIP"), SLOT(gotoOriginSlot()), "ActionGotoOrigin"));
+    gotoMenu->addAction(makeShortcutAction(DIcon("previous"), tr("Previous"), SLOT(gotoPreviousSlot()), "ActionGotoPrevious"), [this](QMenu*)
     {
         return mHistory.historyHasPrev();
     });
-    gotoMenu->addAction(makeShortcutAction(DIcon("next.png"), tr("Next"), SLOT(gotoNextSlot()), "ActionGotoNext"), [this](QMenu*)
+    gotoMenu->addAction(makeShortcutAction(DIcon("next"), tr("Next"), SLOT(gotoNextSlot()), "ActionGotoNext"), [this](QMenu*)
     {
         return mHistory.historyHasNext();
     });
     MenuBuilder* childrenAndParentMenu = new MenuBuilder(this, [this](QMenu * menu)
     {
+        if(!zoomActionHelper())
+            return false;
         duint cursorpos = get_cursor_pos();
         const DisassemblerBlock* currentBlock = nullptr;
         const Instr* currentInstruction = nullptr;
@@ -1694,48 +2295,119 @@ void DisassemblerGraphView::setupContextMenu()
         }
         if(currentInstruction)
         {
+            DISASM_INSTR instr = { 0 };
+            DbgDisasmAt(currentInstruction->addr, &instr);
+            for(int i = 0; i < instr.argcount; i++)
+            {
+                const DISASM_ARG & arg = instr.arg[i];
+                if(arg.type == arg_memory)
+                {
+                    QString segment = "";
+#ifdef _WIN64
+                    if(arg.segment == SEG_GS)
+                        segment = "gs:";
+#else //x32
+                    if(arg.segment == SEG_FS)
+                        segment = "fs:";
+#endif //_WIN64
+                    if(arg.value != arg.constant)
+                        addReferenceAction(menu, arg.value, tr("&Address: ") + segment + QString(arg.mnemonic).toUpper().trimmed());
+                    addReferenceAction(menu, arg.constant, tr("&Constant: ") + getSymbolicName(arg.constant));
+                    addReferenceAction(menu, arg.memvalue, tr("&Value: ") + segment + "[" + QString(arg.mnemonic) + "]");
+                }
+                else
+                {
+                    QString symbolicName = getSymbolicName(arg.value);
+                    QString mnemonic = QString(arg.mnemonic).trimmed();
+                    if(mnemonic != ToHexString(arg.value))
+                        mnemonic = mnemonic + ": " + symbolicName;
+                    else
+                        mnemonic = symbolicName;
+                    addReferenceAction(menu, arg.value, mnemonic);
+                }
+            }
+            menu->addSeparator();
             for(const duint & i : currentBlock->incoming) // This list is incomplete
-                addReferenceAction(menu, i);
+                addReferenceAction(menu, i, tr("Block incoming: %1").arg(getSymbolicName(i)));
             if(!currentBlock->block.terminal)
             {
                 menu->addSeparator();
                 for(const duint & i : currentBlock->block.exits)
-                    addReferenceAction(menu, i);
+                    addReferenceAction(menu, i, tr("Block exit %1").arg(getSymbolicName(i)));
             }
-            //to do: follow a constant
             return true;
         }
         return false;
     });
     gotoMenu->addSeparator();
     gotoMenu->addBuilder(childrenAndParentMenu);
-    mMenuBuilder->addMenu(makeMenu(DIcon("goto.png"), tr("Go to")), gotoMenu);
-    mMenuBuilder->addAction(makeShortcutAction(DIcon("xrefs.png"), tr("Xrefs..."), SLOT(xrefSlot()), "ActionXrefs"));
-    mMenuBuilder->addAction(makeShortcutAction(DIcon("snowman.png"), tr("Decompile"), SLOT(decompileSlot()), "ActionGraphDecompile"));
+    mMenuBuilder->addMenu(makeMenu(DIcon("goto"), tr("Go to")), gotoMenu);
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("helpmnemonic"), tr("Help on mnemonic"), SLOT(mnemonicHelpSlot()), "ActionHelpOnMnemonic"));
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("highlight"), tr("&Highlighting mode"), SLOT(enableHighlightingModeSlot()), "ActionHighlightingMode"));
     mMenuBuilder->addSeparator();
-    mMenuBuilder->addAction(mToggleOverview = makeShortcutAction(DIcon("graph.png"), tr("&Overview"), SLOT(toggleOverviewSlot()), "ActionGraphToggleOverview"));
+    auto ifgraphZoomMode = [this](QMenu*)
+    {
+        return graphZoomMode;
+    };
+
+    mMenuBuilder->addAction(mZoomToCursor = makeShortcutAction(DIcon("zoom"), tr("&Zoom 100%"), SLOT(zoomToCursorSlot()), "ActionGraphZoomToCursor"), ifgraphZoomMode);
+    mMenuBuilder->addAction(mFitToWindow = makeShortcutAction(DIcon("fit"), tr("&Fit to window"), SLOT(fitToWindowSlot()), "ActionGraphFitToWindow"), ifgraphZoomMode);
+    mMenuBuilder->addAction(mToggleOverview = makeShortcutAction(DIcon("graph"), tr("&Overview"), SLOT(toggleOverviewSlot()), "ActionGraphToggleOverview"), ifgraphZoomMode);
     mToggleOverview->setCheckable(true);
-    mMenuBuilder->addAction(mToggleSummary = makeShortcutAction(DIcon("summary.png"), tr("S&ummary"), SLOT(toggleSummarySlot()), "ActionGraphToggleSummary"));
+    mMenuBuilder->addAction(mToggleSummary = makeShortcutAction(DIcon("summary"), tr("S&ummary"), SLOT(toggleSummarySlot()), "ActionGraphToggleSummary"));
     mToggleSummary->setCheckable(true);
-    mMenuBuilder->addAction(mToggleSyncOrigin = makeShortcutAction(DIcon("lock.png"), tr("&Sync with origin"), SLOT(toggleSyncOriginSlot()), "ActionGraphSyncOrigin"));
-    mMenuBuilder->addAction(makeShortcutAction(DIcon("sync.png"), tr("&Refresh"), SLOT(refreshSlot()), "ActionRefresh"));
-    mMenuBuilder->addAction(makeShortcutAction(DIcon("image.png"), tr("&Save as image"), SLOT(saveImageSlot()), "ActionGraphSaveImage"));
+    mMenuBuilder->addAction(mToggleSyncOrigin = makeShortcutAction(DIcon("lock"), tr("&Sync with %1").arg(ArchValue("EIP", "RIP")), SLOT(toggleSyncOriginSlot()), "ActionSync"));
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("sync"), tr("&Refresh"), SLOT(refreshSlot()), "ActionRefresh"));
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("image"), tr("Copy image"), SLOT(copyImageSlot()), "ActionGraphCopyImage"));
+    mMenuBuilder->addAction(makeShortcutAction(DIcon("image"), tr("&Save as image"), SLOT(saveImageSlot()), "ActionGraphSaveImage"));
 
     MenuBuilder* layoutMenu = new MenuBuilder(this);
     QActionGroup* layoutGroup = new QActionGroup(this);
-    layoutGroup->addAction(makeAction(DIcon("narrow.png"), tr("Narrow"), [this]() { setGraphLayout(LayoutType::Narrow); }));
+    layoutGroup->addAction(makeAction(DIcon("narrow"), tr("Narrow"), [this]() { setGraphLayout(LayoutType::Narrow); }));
     QAction* mediumLayout =
-    layoutGroup->addAction(makeAction(DIcon("medium.png"), tr("Medium"), [this]() { setGraphLayout(LayoutType::Medium); }));
-    layoutGroup->addAction(makeAction(DIcon("wide.png"), tr("Wide"), [this]() { setGraphLayout(LayoutType::Wide); }));
+    layoutGroup->addAction(makeAction(DIcon("medium"), tr("Medium"), [this]() { setGraphLayout(LayoutType::Medium); }));
+    layoutGroup->addAction(makeAction(DIcon("wide"), tr("Wide"), [this]() { setGraphLayout(LayoutType::Wide); }));
     for(QAction* layoutAction : layoutGroup->actions())
     {
         layoutAction->setCheckable(true);
         layoutMenu->addAction(layoutAction);
     }
     mediumLayout->setChecked(true);
-    mMenuBuilder->addMenu(makeMenu(DIcon("layout.png"), tr("Layout")), layoutMenu);
+    mMenuBuilder->addMenu(makeMenu(DIcon("layout"), tr("Layout")), layoutMenu);
+
+    mPluginMenu = new QMenu(this);
+    Bridge::getBridge()->emitMenuAddToList(this, mPluginMenu, GUI_GRAPH_MENU);
+    mMenuBuilder->addAction(makeAction(tr("Detach"), [this]() { emit detachGraph(); }), [this](QMenu*) { return qobject_cast<QMainWindow*>(this->parent()) == nullptr; });
+
+    mMenuBuilder->addSeparator();
+    mMenuBuilder->addBuilder(new MenuBuilder(this, [this](QMenu * menu)
+    {
+        DbgMenuPrepare(GUI_GRAPH_MENU);
+        menu->addActions(mPluginMenu->actions());
+        return true;
+    }));
+
+    // Highlighting mode menu
+    mHighlightMenuBuilder = new MenuBuilder(this);
+    mHighlightMenuBuilder->addAction(makeAction(DIcon("copy"), tr("Copy token &text"), SLOT(copyHighlightedTokenTextSlot())));
+    mHighlightMenuBuilder->addAction(makeAction(DIcon("copy_address"), tr("Copy token &value"), SLOT(copyHighlightedTokenValueSlot())), [this](QMenu*)
+    {
+        QString text;
+        if(!getHighlightedTokenValueText(text))
+            return false;
+        return text != mHighlightToken.text;
+    });
 
     mMenuBuilder->loadFromConfig();
+}
+
+void DisassemblerGraphView::showContextMenu(QMouseEvent* event)
+{
+    QMenu menu(this);
+    mMenuBuilder->build(&menu);
+    menu.exec(event->globalPos());
+
+    lastRightClickPosition.pos = {};
 }
 
 void DisassemblerGraphView::keyPressEvent(QKeyEvent* event)
@@ -1744,33 +2416,30 @@ void DisassemblerGraphView::keyPressEvent(QKeyEvent* event)
         return;
     int key = event->key();
     if(key == Qt::Key_Up)
-        DbgCmdExec(QString("graph dis.prev(%1), silent").arg(ToPtrString(cur_instr)).toUtf8().constData());
+        DbgCmdExec(QString("graph dis.prev(%1), silent").arg(ToPtrString(cur_instr)));
     else if(key == Qt::Key_Down)
-        DbgCmdExec(QString("graph dis.next(%1), silent").arg(ToPtrString(cur_instr)).toUtf8().constData());
+        DbgCmdExec(QString("graph dis.next(%1), silent").arg(ToPtrString(cur_instr)));
     else if(key == Qt::Key_Left)
-        DbgCmdExec(QString("graph dis.brtrue(%1), silent").arg(ToPtrString(cur_instr)).toUtf8().constData());
+        DbgCmdExec(QString("graph dis.brtrue(%1), silent").arg(ToPtrString(cur_instr)));
     else if(key == Qt::Key_Right)
-        DbgCmdExec(QString("graph dis.brfalse(%1), silent").arg(ToPtrString(cur_instr)).toUtf8().constData());
+        DbgCmdExec(QString("graph dis.brfalse(%1), silent").arg(ToPtrString(cur_instr)));
     else if(key == Qt::Key_Return || key == Qt::Key_Enter)
     {
         //Add address to history
         if(!mHistoryLock)
             mHistory.addVaToHistory(cur_instr);
-        DbgCmdExec(QString("graph dis.branchdest(%1), silent").arg(ToPtrString(cur_instr)).toUtf8().constData());
+        DbgCmdExec(QString("graph dis.branchdest(%1), silent").arg(ToPtrString(cur_instr)));
     }
-}
-
-void DisassemblerGraphView::followDisassemblerSlot()
-{
-    DbgCmdExec(QString("disasm %1").arg(ToPtrString(this->cur_instr)).toUtf8().constData());
 }
 
 void DisassemblerGraphView::colorsUpdatedSlot()
 {
-    disassemblyBackgroundColor = ConfigColor("GraphNodeBackgroundColor");
-    if(!disassemblyBackgroundColor.alpha())
-        disassemblyBackgroundColor = ConfigColor("DisassemblyBackgroundColor");
+    disassemblyBackgroundColor = ConfigColor("DisassemblyBackgroundColor");
     graphNodeColor = ConfigColor("GraphNodeColor");
+    graphNodeBackgroundColor = ConfigColor("GraphNodeBackgroundColor");
+    if(!graphNodeBackgroundColor.alpha())
+        graphNodeBackgroundColor = disassemblyBackgroundColor;
+    graphCurrentShadowColor = ConfigColor("GraphCurrentShadowColor");
     disassemblySelectionColor = ConfigColor("DisassemblySelectionColor");
     disassemblyTracedColor = ConfigColor("DisassemblyTracedBackgroundColor");
     auto a = disassemblySelectionColor, b = disassemblyTracedColor;
@@ -1783,6 +2452,19 @@ void DisassemblerGraphView::colorsUpdatedSlot()
     mLabelBackgroundColor = ConfigColor("DisassemblyLabelBackgroundColor");
     mAddressColor = ConfigColor("DisassemblyAddressColor");
     mAddressBackgroundColor = ConfigColor("DisassemblyAddressBackgroundColor");
+    duint addressColorCount = ConfigUint("Colors", "AddressColorCount");
+    duint addressColorAlpha = ConfigUint("Colors", "AddressColorAlpha");
+    mAddressColorPresets.assign(addressColorCount + 1, QColor(Qt::transparent));
+    for(duint i = 0; i < addressColorCount; i++)
+    {
+        char addressColor[MAX_SETTING_SIZE] = "";
+        if(BridgeSettingGet("Colors", QString("AddressColor%1").arg(i).toUtf8().constData(), addressColor))
+        {
+            QColor color = QColor(addressColor);
+            color.setAlpha(addressColorAlpha);
+            mAddressColorPresets[i + 1] = color;
+        }
+    }
 
     jmpColor = ConfigColor("GraphJmpColor");
     brtrueColor = ConfigColor("GraphBrtrueColor");
@@ -1795,9 +2477,12 @@ void DisassemblerGraphView::colorsUpdatedSlot()
     mCipColor = ConfigColor("GraphCipColor");
     mBreakpointColor = ConfigColor("GraphBreakpointColor");
     mDisabledBreakpointColor = ConfigColor("GraphDisabledBreakpointColor");
+    mBookmarkBackgroundColor = ConfigColor("DisassemblyBookmarkBackgroundColor");
+    mInstructionHighlightColor = ConfigColor("InstructionHighlightColor");
+    mInstructionHighlightBackgroundColor = ConfigColor("InstructionHighlightBackgroundColor");
 
     fontChanged();
-    loadCurrentGraph();
+    loadCurrentGraphSlot();
 }
 
 void DisassemblerGraphView::fontsUpdatedSlot()
@@ -1812,12 +2497,14 @@ void DisassemblerGraphView::shortcutsUpdatedSlot()
 
 void DisassemblerGraphView::toggleOverviewSlot()
 {
+    if(graphZoomMode)
+        return;
     drawOverview = !drawOverview;
     if(onlySummary)
     {
         onlySummary = false;
         mToggleSummary->setChecked(false);
-        loadCurrentGraph();
+        loadCurrentGraphSlot();
     }
     else
         this->viewport()->update();
@@ -1827,16 +2514,16 @@ void DisassemblerGraphView::toggleSummarySlot()
 {
     drawOverview = false;
     onlySummary = !onlySummary;
-    loadCurrentGraph();
+    loadCurrentGraphSlot();
 }
 
 void DisassemblerGraphView::selectionGetSlot(SELECTIONDATA* selection)
 {
     selection->start = selection->end = cur_instr;
-    Bridge::getBridge()->setResult(1);
+    Bridge::getBridge()->setResult(BridgeResult::SelectionGet, 1);
 }
 
-void DisassemblerGraphView::disassembleAtSlot(dsint va, dsint cip)
+void DisassemblerGraphView::disassembleAtSlot(duint va, duint cip)
 {
     Q_UNUSED(va);
     auto cipChanged = mCip != cip;
@@ -1857,7 +2544,7 @@ void DisassemblerGraphView::gotoExpressionSlot()
     if(mGoto->exec() == QDialog::Accepted)
     {
         duint value = DbgValFromString(mGoto->expressionText.toUtf8().constData());
-        DbgCmdExec(QString().sprintf("graph %p, silent", value).toUtf8().constData());
+        DbgCmdExec(QString().sprintf("graph %p, silent", value));
     }
 }
 
@@ -1871,7 +2558,7 @@ void DisassemblerGraphView::gotoPreviousSlot()
     if(mHistory.historyHasPrev())
     {
         mHistoryLock = true;
-        DbgCmdExecDirect(QString("graph %1, silent").arg(ToPtrString(mHistory.historyPrev())).toUtf8().constData());
+        DbgCmdExecDirect(QString("graph %1, silent").arg(ToPtrString(mHistory.historyPrev())));
         mHistoryLock = false;
     }
 }
@@ -1881,7 +2568,7 @@ void DisassemblerGraphView::gotoNextSlot()
     if(mHistory.historyHasNext())
     {
         mHistoryLock = true;
-        DbgCmdExecDirect(QString("graph %1, silent").arg(ToPtrString(mHistory.historyNext())).toUtf8().constData());
+        DbgCmdExecDirect(QString("graph %1, silent").arg(ToPtrString(mHistory.historyNext())));
         mHistoryLock = false;
     }
 }
@@ -1897,129 +2584,112 @@ void DisassemblerGraphView::toggleSyncOriginSlot()
 
 void DisassemblerGraphView::refreshSlot()
 {
-    DbgCmdExec(QString("graph %1, force").arg(ToPtrString(this->cur_instr)).toUtf8().constData());
+    DbgCmdExec(QString("graph %1, force").arg(ToPtrString(this->cur_instr)));
+}
+
+void DisassemblerGraphView::paintImage(QPainter* painter)
+{
+    //this->viewport()->update();
+
+    //TODO: speed up large graph saving or show gif loader so it won't look like it has crashed
+
+    //Image corresponds to the current zoom level
+    QSize size = this->viewport()->size();
+    QPoint scrollbarPos = QPoint(this->horizontalScrollBar()->value(), this->verticalScrollBar()->value());
+
+    // expand to full render Rectangle
+    this->viewport()->resize(this->renderWidth, this->renderHeight);
+
+    if(graphZoomMode)
+    {
+        adjustSize(this->renderWidth, this->renderHeight, QPoint(), true); //set scrollbars to 50%
+    }
+
+    //save viewport to image
+    viewport()->render(painter);
+
+    //restore changes made to viewport for full render saving
+    viewport()->resize(size);
+
+    if(graphZoomMode)
+    {
+        horizontalScrollBar()->setValue(scrollbarPos.x());
+        verticalScrollBar()->setValue(scrollbarPos.y());
+    }
+}
+
+QImage DisassemblerGraphView::getImage()
+{
+    auto scaleFactor = devicePixelRatioF();
+    QSize completeRenderRect = QSize(renderWidth * scaleFactor, renderHeight * scaleFactor);
+    QImage img(completeRenderRect, QImage::Format_ARGB32);
+    img.setDevicePixelRatio(scaleFactor);
+    QPainter painter(&img);
+    paintImage(&painter);
+    return img;
 }
 
 void DisassemblerGraphView::saveImageSlot()
 {
-    saveGraph = true;
-    this->viewport()->update();
+    QString path = QFileDialog::getSaveFileName(this, tr("Save as image"), "", tr("PNG file (*.png);;WebP lossless file (*.webp);;BMP file (*.bmp);;TIFF file (*.tif);;PDF file (*.pdf)"));
+    if(path.isEmpty())
+        return;
+
+    if(path.endsWith(".pdf", Qt::CaseInsensitive))
+    {
+        QPdfWriter pdf(path);
+        pdf.setCreator(QApplication::applicationDisplayName());
+        pdf.setPageSize(QPageSize(QSizeF(renderWidth, renderHeight), QPageSize::Point));
+        pdf.setResolution(72.0);
+        pdf.setTitle(getSymbolicName(currentGraph.entryPoint));
+        pdf.setPageMargins(QMarginsF(0.0, 0.0, 0.0, 0.0));
+        QPainter painter(&pdf);
+        paintImage(&painter);
+        return;
+    }
+    QImage img = getImage();
+    bool success;
+    if(!path.endsWith(".webp", Qt::CaseInsensitive))
+        success = img.save(path);
+    else
+        success = img.save(path, nullptr, 100); //WebP needs this to save in lossless format. But this makes PNG larger than BMP.
+
+    if(!success)
+        SimpleErrorBox(this, tr("Error"), tr("Image saving failed!"));
 }
 
-void DisassemblerGraphView::setCommentSlot()
+void DisassemblerGraphView::copyImageSlot()
 {
-    duint wVA = this->get_cursor_pos();
-    LineEditDialog mLineEdit(this);
-    mLineEdit.setTextMaxLength(MAX_COMMENT_SIZE - 2);
-    QString addr_text = ToPtrString(wVA);
-    char comment_text[MAX_COMMENT_SIZE] = "";
-    if(!DbgIsDebugging())
-        return;
-    if(!DbgMemIsValidReadPtr(wVA))
-        return;
+    QImage img = getImage();
 
-    if(DbgGetCommentAt((duint)wVA, comment_text))
-    {
-        if(comment_text[0] == '\1') //automatic comment
-            mLineEdit.setText(QString(comment_text + 1));
-        else
-            mLineEdit.setText(QString(comment_text));
-    }
-
-    mLineEdit.setWindowTitle(tr("Add comment at ") + addr_text);
-
-    if(mLineEdit.exec() != QDialog::Accepted)
-        return;
-
-    if(!DbgSetCommentAt(wVA, mLineEdit.editText.replace('\r', "").replace('\n', "").toUtf8().constData()))
-        SimpleErrorBox(this, tr("Error!"), tr("DbgSetCommentAt failed!"));
-
-    this->refreshSlot();
-}
-
-void DisassemblerGraphView::setLabelSlot()
-{
-    duint wVA = this->get_cursor_pos();
-    LineEditDialog mLineEdit(this);
-    mLineEdit.setTextMaxLength(MAX_LABEL_SIZE - 2);
-    QString addr_text = ToPtrString(wVA);
-    char label_text[MAX_LABEL_SIZE] = "";
-    if(!DbgIsDebugging())
-        return;
-    if(!DbgMemIsValidReadPtr(wVA))
-        return;
-
-    if(DbgGetLabelAt((duint)wVA, SEG_DEFAULT, label_text))
-        mLineEdit.setText(QString(label_text));
-
-    mLineEdit.setWindowTitle(tr("Add label at ") + addr_text);
-restart:
-    if(mLineEdit.exec() != QDialog::Accepted)
-        return;
-
-    QByteArray utf8data = mLineEdit.editText.toUtf8();
-    if(!utf8data.isEmpty() && DbgIsValidExpression(utf8data.constData()) && DbgValFromString(utf8data.constData()) != wVA)
-    {
-        QMessageBox msg(QMessageBox::Warning, tr("The label may be in use"),
-                        tr("The label \"%1\" may be an existing label or a valid expression. Using such label might have undesired effects. Do you still want to continue?").arg(mLineEdit.editText),
-                        QMessageBox::Yes | QMessageBox::No, this);
-        msg.setWindowIcon(DIcon("compile-warning.png"));
-        msg.setParent(this, Qt::Dialog);
-        msg.setWindowFlags(msg.windowFlags() & (~Qt::WindowContextHelpButtonHint));
-        if(msg.exec() == QMessageBox::No)
-            goto restart;
-    }
-    if(!DbgSetLabelAt(wVA, utf8data.constData()))
-        SimpleErrorBox(this, tr("Error!"), tr("DbgSetLabelAt failed!"));
-
-    this->refreshSlot();
+    QClipboard* clipboard = QApplication::clipboard();
+    clipboard->setImage(img);
 }
 
 void DisassemblerGraphView::xrefSlot()
 {
-
     if(!DbgIsDebugging())
         return;
-    duint wVA = this->get_cursor_pos();
-    if(!DbgMemIsValidReadPtr(wVA))
+    duint va = this->get_cursor_pos();
+    if(!DbgMemIsValidReadPtr(va))
         return;
     XREF_INFO mXrefInfo;
-    DbgXrefGet(wVA, &mXrefInfo);
+    DbgXrefGet(va, &mXrefInfo);
     if(!mXrefInfo.refcount)
         return;
     BridgeFree(mXrefInfo.references);
     if(!mXrefDlg)
         mXrefDlg = new XrefBrowseDialog(this);
-    mXrefDlg->setup(wVA, "graph");
+    mXrefDlg->setup(va, [](duint addr)
+    {
+        DbgCmdExec(QString("graph %1").arg(ToPtrString(addr)));
+    });
     mXrefDlg->showNormal();
 }
 
-void DisassemblerGraphView::decompileSlot()
+void DisassemblerGraphView::followDisassemblySlot()
 {
-    std::vector<SnowmanRange> ranges;
-    ranges.reserve(currentGraph.nodes.size());
-
-    if(!DbgIsDebugging())
-        return;
-    if(currentGraph.nodes.empty())
-        return;
-    SnowmanRange r;
-    for(const auto & nodeIt : currentGraph.nodes)
-    {
-        const BridgeCFNode & node = nodeIt.second;
-        r.start = node.instrs.empty() ? node.start : node.instrs[0].addr;
-        r.end = node.instrs.empty() ? node.end : node.instrs[node.instrs.size() - 1].addr;
-        BASIC_INSTRUCTION_INFO info;
-        DbgDisasmFastAt(r.end, &info);
-        r.end += info.size - 1;
-        ranges.push_back(r);
-    }
-    std::sort(ranges.begin(), ranges.end(), [](const SnowmanRange & a, const SnowmanRange & b)
-    {
-        return a.start > b.start;
-    });
-    emit displaySnowmanWidget();
-    DecompileRanges(Bridge::getBridge()->snowmanView, ranges.data(), ranges.size());
+    mCommonActions->followDisassemblySlot();
 }
 
 void DisassemblerGraphView::followActionSlot()
@@ -2028,6 +2698,93 @@ void DisassemblerGraphView::followActionSlot()
     if(action)
     {
         QString data = action->data().toString();
-        DbgCmdExecDirect(QString("graph %1, silent").arg(data).toUtf8().constData());
+        DbgCmdExecDirect(QString("graph %1, silent").arg(data));
     }
+}
+
+void DisassemblerGraphView::mnemonicHelpSlot()
+{
+    unsigned char data[16] = { 0xCC };
+    auto addr = this->get_cursor_pos();
+    DbgMemRead(addr, data, sizeof(data));
+    Zydis zydis;
+    zydis.Disassemble(addr, data);
+    DbgCmdExecDirect(QString("mnemonichelp %1").arg(zydis.Mnemonic().c_str()));
+    emit displayLogWidget();
+}
+
+void DisassemblerGraphView::fitToWindowSlot()
+{
+    auto areaSize = viewport()->size();
+    qreal sx = qreal(areaSize.width()) / qreal(this->width);
+    qreal sy = qreal(areaSize.height()) / qreal(this->height);
+    zoomLevelOld = zoomLevel;
+    zoomLevel = qMin(qMin(sx, sy), qreal(1));
+    zoomDirection = -1;
+    this->adjustSize(areaSize.width(), areaSize.height(), QPoint(), true);
+    this->viewport()->update();
+}
+
+void DisassemblerGraphView::zoomToCursorSlot()
+{
+    QPoint pos;
+
+    if(!lastRightClickPosition.pos.isNull())
+    {
+        pos = lastRightClickPosition.pos;
+    }
+    else
+    {
+        pos = this->mapFromGlobal(QCursor::pos());
+    }
+    zoomLevelOld = zoomLevel;
+    zoomLevel = 1;
+    zoomDirection = 1;
+    auto areaSize = viewport()->size();
+    this->adjustSize(areaSize.width(), areaSize.height(), pos);
+    this->viewport()->update();
+}
+
+void DisassemblerGraphView::getCurrentGraphSlot(BridgeCFGraphList* graphList)
+{
+    *graphList = currentGraph.ToGraphList();
+    Bridge::getBridge()->setResult(BridgeResult::GraphCurrent);
+}
+
+void DisassemblerGraphView::dbgStateChangedSlot(DBGSTATE state)
+{
+    if(state == stopped)
+    {
+        resetGraph();
+        this->viewport()->update();
+    }
+}
+
+void DisassemblerGraphView::copyHighlightedTokenTextSlot()
+{
+    Bridge::CopyToClipboard(mHighlightToken.text);
+}
+
+void DisassemblerGraphView::copyHighlightedTokenValueSlot()
+{
+    QString text;
+    if(getHighlightedTokenValueText(text))
+        Bridge::CopyToClipboard(text);
+}
+
+bool DisassemblerGraphView::getHighlightedTokenValueText(QString & text) const
+{
+    if(mHighlightToken.type <= ZydisTokenizer::TokenType::MnemonicUnusual)
+        return false;
+    duint value = mHighlightToken.value.value;
+    if(!mHighlightToken.value.size && !DbgFunctions()->ValFromString(mHighlightToken.text.toUtf8().constData(), &value))
+        return false;
+    text = ToHexString(value);
+    return true;
+}
+
+void DisassemblerGraphView::enableHighlightingModeSlot()
+{
+    mHighlightingModeEnabled = !mHighlightingModeEnabled;
+    this->viewport()->update();
 }

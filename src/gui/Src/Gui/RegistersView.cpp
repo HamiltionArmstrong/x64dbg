@@ -1,29 +1,81 @@
-#include <QClipboard>
 #include <QMessageBox>
-#include <QListWidget>
 #include <QToolTip>
+#include <QMouseEvent>
+#include <QContextMenuEvent>
+#include <QPainter>
+#include <QResizeEvent>
+#include <QPushButton>
 #include <stdint.h>
+#include <QListWidget>
+#include <QAccessibleEvent>
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+#include <x86intrin.h>
+#endif
+
 #include "RegistersView.h"
-#include "CPUWidget.h"
+#include "Accessible/AccessibleRegistersView.h"
+#include "Configuration.h"
+#include "MiscUtil.h"
+#include "Disassembler/ZydisTokenizer.h"
+#include "Disassembler/QZydis.h"
+#ifdef X64DBG
 #include "CPUDisassembly.h"
 #include "CPUMultiDump.h"
-#include "Configuration.h"
 #include "WordEditDialog.h"
 #include "LineEditDialog.h"
-#include "EditFloatRegister.h"
 #include "SelectFields.h"
-#include "MiscUtil.h"
 #include "ldconvert.h"
+#endif
+
+class RegistersView::RegistersCanvas : public QWidget
+{
+    RegistersView* mView;
+public:
+    explicit RegistersCanvas(RegistersView* view) : QWidget(view), mView(view)
+    {
+        setMouseTracking(true);
+    }
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        QPainter painter(this);
+        mView->paintRegisters(&painter, event->rect());
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        mView->setFocus();
+        mView->mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        mView->mouseMoveEvent(event);
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent* event) override
+    {
+        mView->mouseDoubleClickEvent(event);
+    }
+
+    void contextMenuEvent(QContextMenuEvent* event) override
+    {
+        emit mView->customContextMenuRequested(mView->mapFromGlobal(event->globalPos()));
+        event->accept();
+    }
+};
+
+// Qt6 removed QFontMetrics::width() - provide file-local compat
+#if QT_VERSION >= QT_VERSION_CHECK(5, 11, 0)
+#define FONT_WIDTH(fm, s) (fm).horizontalAdvance(s)
+#else
+#define FONT_WIDTH(fm, s) (fm).width(s)
+#endif
 
 int RegistersView::getEstimateHeight()
 {
     return mRowsNeeded * mRowHeight;
-}
-
-void RegistersView::SetChangeButton(QPushButton* push_button)
-{
-    mChangeViewButton = push_button;
-    fontsUpdatedSlot();
 }
 
 void RegistersView::InitMappings()
@@ -31,100 +83,135 @@ void RegistersView::InitMappings()
     // create mapping from internal id to name
     mRegisterMapping.clear();
     mRegisterPlaces.clear();
+    mRegisterRelativePlaces.clear();
     int offset = 0;
 
     /* Register_Position is a struct definition the position
      *
      * (line , start, labelwidth, valuesize )
      */
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
     mRegisterMapping.insert(CAX, "RAX");
     mRegisterPlaces.insert(CAX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CAX, Register_Relative_Position(UNKNOWN, CBX));
     mRegisterMapping.insert(CBX, "RBX");
     mRegisterPlaces.insert(CBX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CBX, Register_Relative_Position(CAX, CCX));
     mRegisterMapping.insert(CCX, "RCX");
     mRegisterPlaces.insert(CCX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CCX, Register_Relative_Position(CBX, CDX));
     mRegisterMapping.insert(CDX, "RDX");
     mRegisterPlaces.insert(CDX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CDX, Register_Relative_Position(CCX, CBP));
     mRegisterMapping.insert(CBP, "RBP");
     mRegisterPlaces.insert(CBP, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CBP, Register_Relative_Position(CDX, CSP));
     mRegisterMapping.insert(CSP, "RSP");
     mRegisterPlaces.insert(CSP, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CSP, Register_Relative_Position(CBP, CSI));
     mRegisterMapping.insert(CSI, "RSI");
     mRegisterPlaces.insert(CSI, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CSI, Register_Relative_Position(CSP, CDI));
     mRegisterMapping.insert(CDI, "RDI");
     mRegisterPlaces.insert(CDI, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CDI, Register_Relative_Position(CSI, R8));
 
     offset++;
 
     mRegisterMapping.insert(R8, "R8");
     mRegisterPlaces.insert(R8, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R8, Register_Relative_Position(CDI, R9));
     mRegisterMapping.insert(R9, "R9");
     mRegisterPlaces.insert(R9, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R9, Register_Relative_Position(R8, R10));
     mRegisterMapping.insert(R10, "R10");
     mRegisterPlaces.insert(R10, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R10, Register_Relative_Position(R9, R11));
     mRegisterMapping.insert(R11, "R11");
     mRegisterPlaces.insert(R11, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R11, Register_Relative_Position(R10, R12));
     mRegisterMapping.insert(R12, "R12");
     mRegisterPlaces.insert(R12, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R12, Register_Relative_Position(R11, R13));
     mRegisterMapping.insert(R13, "R13");
     mRegisterPlaces.insert(R13, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R13, Register_Relative_Position(R12, R14));
     mRegisterMapping.insert(R14, "R14");
     mRegisterPlaces.insert(R14, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R14, Register_Relative_Position(R13, R15));
     mRegisterMapping.insert(R15, "R15");
     mRegisterPlaces.insert(R15, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(R15, Register_Relative_Position(R14, CIP));
 
     offset++;
 
     mRegisterMapping.insert(CIP, "RIP");
     mRegisterPlaces.insert(CIP, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CIP, Register_Relative_Position(R15, EFLAGS));
 
     offset++;
 
     mRegisterMapping.insert(EFLAGS, "RFLAGS");
     mRegisterPlaces.insert(EFLAGS, Register_Position(offset++, 0, 9, sizeof(duint) * 2));
-#else //x32
+    mRegisterRelativePlaces.insert(EFLAGS, Register_Relative_Position(CIP, ZF));
+#else //x86-32
     mRegisterMapping.insert(CAX, "EAX");
     mRegisterPlaces.insert(CAX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CAX, Register_Relative_Position(UNKNOWN, CBX));
     mRegisterMapping.insert(CBX, "EBX");
     mRegisterPlaces.insert(CBX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CBX, Register_Relative_Position(CAX, CCX));
     mRegisterMapping.insert(CCX, "ECX");
     mRegisterPlaces.insert(CCX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CCX, Register_Relative_Position(CBX, CDX));
     mRegisterMapping.insert(CDX, "EDX");
     mRegisterPlaces.insert(CDX, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CDX, Register_Relative_Position(CCX, CBP));
     mRegisterMapping.insert(CBP, "EBP");
     mRegisterPlaces.insert(CBP, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CBP, Register_Relative_Position(CDX, CSP));
     mRegisterMapping.insert(CSP, "ESP");
     mRegisterPlaces.insert(CSP, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CSP, Register_Relative_Position(CBP, CSI));
     mRegisterMapping.insert(CSI, "ESI");
     mRegisterPlaces.insert(CSI, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CSI, Register_Relative_Position(CSP, CDI));
     mRegisterMapping.insert(CDI, "EDI");
     mRegisterPlaces.insert(CDI, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CDI, Register_Relative_Position(CSI, CIP));
 
     offset++;
 
     mRegisterMapping.insert(CIP, "EIP");
     mRegisterPlaces.insert(CIP, Register_Position(offset++, 0, 6, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(CIP, Register_Relative_Position(CDI, EFLAGS));
 
     offset++;
 
     mRegisterMapping.insert(EFLAGS, "EFLAGS");
     mRegisterPlaces.insert(EFLAGS, Register_Position(offset++, 0, 9, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(EFLAGS, Register_Relative_Position(CIP, ZF));
 #endif
 
     mRegisterMapping.insert(ZF, "ZF");
     mRegisterPlaces.insert(ZF, Register_Position(offset, 0, 3, 1));
+    mRegisterRelativePlaces.insert(ZF, Register_Relative_Position(EFLAGS, PF, EFLAGS, OF));
     mRegisterMapping.insert(PF, "PF");
     mRegisterPlaces.insert(PF, Register_Position(offset, 6, 3, 1));
+    mRegisterRelativePlaces.insert(PF, Register_Relative_Position(ZF, AF, EFLAGS, SF));
     mRegisterMapping.insert(AF, "AF");
     mRegisterPlaces.insert(AF, Register_Position(offset++, 12, 3, 1));
+    mRegisterRelativePlaces.insert(AF, Register_Relative_Position(PF, OF, EFLAGS, DF));
 
     mRegisterMapping.insert(OF, "OF");
     mRegisterPlaces.insert(OF, Register_Position(offset, 0, 3, 1));
+    mRegisterRelativePlaces.insert(OF, Register_Relative_Position(AF, SF, ZF, CF));
     mRegisterMapping.insert(SF, "SF");
     mRegisterPlaces.insert(SF, Register_Position(offset, 6, 3, 1));
+    mRegisterRelativePlaces.insert(SF, Register_Relative_Position(OF, DF, PF, TF));
     mRegisterMapping.insert(DF, "DF");
     mRegisterPlaces.insert(DF, Register_Position(offset++, 12, 3, 1));
+    mRegisterRelativePlaces.insert(DF, Register_Relative_Position(SF, CF, AF, IF));
 
     mRegisterMapping.insert(CF, "CF");
     mRegisterPlaces.insert(CF, Register_Position(offset, 0, 3, 1));
@@ -132,452 +219,801 @@ void RegistersView::InitMappings()
     mRegisterPlaces.insert(TF, Register_Position(offset, 6, 3, 1));
     mRegisterMapping.insert(IF, "IF");
     mRegisterPlaces.insert(IF, Register_Position(offset++, 12, 3, 1));
+#ifdef X64DBG
+    mRegisterRelativePlaces.insert(CF, Register_Relative_Position(DF, TF, OF, LastError));
+    mRegisterRelativePlaces.insert(TF, Register_Relative_Position(CF, IF, SF, LastError));
+    mRegisterRelativePlaces.insert(IF, Register_Relative_Position(TF, LastError, DF, LastError));
 
     offset++;
 
     mRegisterMapping.insert(LastError, "LastError");
     mRegisterPlaces.insert(LastError, Register_Position(offset++, 0, 11, 20));
+    mRegisterRelativePlaces.insert(LastError, Register_Relative_Position(IF, LastStatus));
     mMODIFYDISPLAY.insert(LastError);
     mRegisterMapping.insert(LastStatus, "LastStatus");
     mRegisterPlaces.insert(LastStatus, Register_Position(offset++, 0, 11, 20));
+    mRegisterRelativePlaces.insert(LastStatus, Register_Relative_Position(LastError, GS));
     mMODIFYDISPLAY.insert(LastStatus);
 
     offset++;
 
     mRegisterMapping.insert(GS, "GS");
     mRegisterPlaces.insert(GS, Register_Position(offset, 0, 3, 4));
+    mRegisterRelativePlaces.insert(GS, Register_Relative_Position(LastStatus, FS, LastStatus, ES));
     mRegisterMapping.insert(FS, "FS");
     mRegisterPlaces.insert(FS, Register_Position(offset++, 9, 3, 4));
+    mRegisterRelativePlaces.insert(FS, Register_Relative_Position(GS, ES, LastStatus, DS));
+#else
+    mRegisterRelativePlaces.insert(CF, Register_Relative_Position(DF, TF, OF, GS));
+    mRegisterRelativePlaces.insert(TF, Register_Relative_Position(CF, IF, SF, GS));
+    mRegisterRelativePlaces.insert(IF, Register_Relative_Position(TF, GS, DF, GS));
+
+    offset++;
+
+    mRegisterMapping.insert(GS, "GS");
+    mRegisterPlaces.insert(GS, Register_Position(offset, 0, 3, 4));
+    mRegisterRelativePlaces.insert(GS, Register_Relative_Position(IF, FS, IF, ES));
+    mRegisterMapping.insert(FS, "FS");
+    mRegisterPlaces.insert(FS, Register_Position(offset++, 9, 3, 4));
+    mRegisterRelativePlaces.insert(FS, Register_Relative_Position(GS, ES, IF, DS));
+#endif
     mRegisterMapping.insert(ES, "ES");
     mRegisterPlaces.insert(ES, Register_Position(offset, 0, 3, 4));
+    mRegisterRelativePlaces.insert(ES, Register_Relative_Position(FS, DS, GS, CS));
     mRegisterMapping.insert(DS, "DS");
     mRegisterPlaces.insert(DS, Register_Position(offset++, 9, 3, 4));
+    mRegisterRelativePlaces.insert(DS, Register_Relative_Position(ES, CS, FS, SS));
     mRegisterMapping.insert(CS, "CS");
     mRegisterPlaces.insert(CS, Register_Position(offset, 0, 3, 4));
     mRegisterMapping.insert(SS, "SS");
     mRegisterPlaces.insert(SS, Register_Position(offset++, 9, 3, 4));
 
+
     if(mShowFpu)
     {
+        REGISTER_NAME tempRegisterName = UNKNOWN;
         offset++;
 
-        mRegisterMapping.insert(x87r0, "x87r0");
-        mRegisterPlaces.insert(x87r0, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r1, "x87r1");
-        mRegisterPlaces.insert(x87r1, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r2, "x87r2");
-        mRegisterPlaces.insert(x87r2, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r3, "x87r3");
-        mRegisterPlaces.insert(x87r3, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r4, "x87r4");
-        mRegisterPlaces.insert(x87r4, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r5, "x87r5");
-        mRegisterPlaces.insert(x87r5, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r6, "x87r6");
-        mRegisterPlaces.insert(x87r6, Register_Position(offset++, 0, 6, 10 * 2));
-        mRegisterMapping.insert(x87r7, "x87r7");
-        mRegisterPlaces.insert(x87r7, Register_Position(offset++, 0, 6, 10 * 2));
+        if(mFpuMode == 1)
+        {
+            tempRegisterName = x87r0;
+
+            mRegisterMapping.insert(x87r0, "x87r0");
+            mRegisterPlaces.insert(x87r0, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r0, Register_Relative_Position(SS, x87r1));
+            mRegisterMapping.insert(x87r1, "x87r1");
+            mRegisterPlaces.insert(x87r1, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r1, Register_Relative_Position(x87r0, x87r2));
+            mRegisterMapping.insert(x87r2, "x87r2");
+            mRegisterPlaces.insert(x87r2, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r2, Register_Relative_Position(x87r1, x87r3));
+            mRegisterMapping.insert(x87r3, "x87r3");
+            mRegisterPlaces.insert(x87r3, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r3, Register_Relative_Position(x87r2, x87r4));
+            mRegisterMapping.insert(x87r4, "x87r4");
+            mRegisterPlaces.insert(x87r4, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r4, Register_Relative_Position(x87r3, x87r5));
+            mRegisterMapping.insert(x87r5, "x87r5");
+            mRegisterPlaces.insert(x87r5, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r5, Register_Relative_Position(x87r4, x87r6));
+            mRegisterMapping.insert(x87r6, "x87r6");
+            mRegisterPlaces.insert(x87r6, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r6, Register_Relative_Position(x87r5, x87r7));
+            mRegisterMapping.insert(x87r7, "x87r7");
+            mRegisterPlaces.insert(x87r7, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87r7, Register_Relative_Position(x87r6, x87TagWord));
+
+        }
+        else if(mFpuMode == 0)
+        {
+            tempRegisterName = x87st0;
+
+            mRegisterMapping.insert(x87st0, "ST(0)");
+            mRegisterPlaces.insert(x87st0, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st0, Register_Relative_Position(SS, x87st1));
+            mRegisterMapping.insert(x87st1, "ST(1)");
+            mRegisterPlaces.insert(x87st1, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st1, Register_Relative_Position(x87st0, x87st2));
+            mRegisterMapping.insert(x87st2, "ST(2)");
+            mRegisterPlaces.insert(x87st2, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st2, Register_Relative_Position(x87st1, x87st3));
+            mRegisterMapping.insert(x87st3, "ST(3)");
+            mRegisterPlaces.insert(x87st3, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st3, Register_Relative_Position(x87st2, x87st4));
+            mRegisterMapping.insert(x87st4, "ST(4)");
+            mRegisterPlaces.insert(x87st4, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st4, Register_Relative_Position(x87st3, x87st5));
+            mRegisterMapping.insert(x87st5, "ST(5)");
+            mRegisterPlaces.insert(x87st5, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st5, Register_Relative_Position(x87st4, x87st6));
+            mRegisterMapping.insert(x87st6, "ST(6)");
+            mRegisterPlaces.insert(x87st6, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st6, Register_Relative_Position(x87st5, x87st7));
+            mRegisterMapping.insert(x87st7, "ST(7)");
+            mRegisterPlaces.insert(x87st7, Register_Position(offset++, 0, 6, 10 * 2));
+            mRegisterRelativePlaces.insert(x87st7, Register_Relative_Position(x87st6, x87TagWord));
+
+        }
+        else if(mFpuMode == 2)
+        {
+            tempRegisterName = MM0;
+
+            mRegisterMapping.insert(MM0, "MM0");
+            mRegisterPlaces.insert(MM0, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM0, Register_Relative_Position(SS, MM1));
+            mRegisterMapping.insert(MM1, "MM1");
+            mRegisterPlaces.insert(MM1, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM1, Register_Relative_Position(MM0, MM2));
+            mRegisterMapping.insert(MM2, "MM2");
+            mRegisterPlaces.insert(MM2, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM2, Register_Relative_Position(MM1, MM3));
+            mRegisterMapping.insert(MM3, "MM3");
+            mRegisterPlaces.insert(MM3, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM3, Register_Relative_Position(MM2, MM4));
+            mRegisterMapping.insert(MM4, "MM4");
+            mRegisterPlaces.insert(MM4, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM4, Register_Relative_Position(MM3, MM5));
+            mRegisterMapping.insert(MM5, "MM5");
+            mRegisterPlaces.insert(MM5, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM5, Register_Relative_Position(MM4, MM6));
+            mRegisterMapping.insert(MM6, "MM6");
+            mRegisterPlaces.insert(MM6, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM6, Register_Relative_Position(MM5, MM7));
+            mRegisterMapping.insert(MM7, "MM7");
+            mRegisterPlaces.insert(MM7, Register_Position(offset++, 0, 4, 8 * 2));
+            mRegisterRelativePlaces.insert(MM7, Register_Relative_Position(MM6, x87TagWord));
+        }
+        mRegisterRelativePlaces.insert(CS, Register_Relative_Position(DS, SS, ES, tempRegisterName));
+        mRegisterRelativePlaces.insert(SS, Register_Relative_Position(CS, tempRegisterName, DS, tempRegisterName));
 
         offset++;
 
         mRegisterMapping.insert(x87TagWord, "x87TagWord");
-        mRegisterPlaces.insert(x87TagWord, Register_Position(offset++, 0, 11, sizeof(WORD) * 2));
+        mRegisterPlaces.insert(x87TagWord, Register_Position(offset++, 0, 11, sizeof(uint16_t) * 2));
+
+        switch(mFpuMode)
+        {
+        case 0:
+            tempRegisterName = x87st7;
+            break;
+        case 1:
+            tempRegisterName = x87r7;
+            break;
+        case 2:
+            tempRegisterName = MM7;
+            break;
+        }
+        mRegisterRelativePlaces.insert(x87TagWord, Register_Relative_Position(tempRegisterName, x87TW_0));
+
         //Special treatment of long internationalized string
         int NextColumnPosition = 20;
         int temp;
         QFontMetrics metrics(font());
         //13 = 20 - strlen("Nonzero")
-        temp = metrics.width(QApplication::translate("RegistersView_ConstantsOfRegisters", "Nonzero")) / mCharWidth + 13;
+        temp = FONT_WIDTH(metrics, QApplication::translate("RegistersView_ConstantsOfRegisters", "Nonzero")) / mCharWidth + 13;
         NextColumnPosition = std::max(NextColumnPosition, temp);
-        temp = metrics.width(QApplication::translate("RegistersView_ConstantsOfRegisters", "Zero")) / mCharWidth + 13;
+        temp = FONT_WIDTH(metrics, QApplication::translate("RegistersView_ConstantsOfRegisters", "Zero")) / mCharWidth + 13;
         NextColumnPosition = std::max(NextColumnPosition, temp);
-        temp = metrics.width(QApplication::translate("RegistersView_ConstantsOfRegisters", "Special")) / mCharWidth + 13;
+        temp = FONT_WIDTH(metrics, QApplication::translate("RegistersView_ConstantsOfRegisters", "Special")) / mCharWidth + 13;
         NextColumnPosition = std::max(NextColumnPosition, temp);
-        temp = metrics.width(QApplication::translate("RegistersView_ConstantsOfRegisters", "Empty")) / mCharWidth + 13;
+        temp = FONT_WIDTH(metrics, QApplication::translate("RegistersView_ConstantsOfRegisters", "Empty")) / mCharWidth + 13;
         NextColumnPosition = std::max(NextColumnPosition, temp);
         mRegisterMapping.insert(x87TW_0, "x87TW_0");
         mRegisterPlaces.insert(x87TW_0, Register_Position(offset, 0, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_0, Register_Relative_Position(x87TagWord, x87TW_1, x87TagWord, x87TW_2));
         mRegisterMapping.insert(x87TW_1, "x87TW_1");
         mRegisterPlaces.insert(x87TW_1, Register_Position(offset++, NextColumnPosition, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_1, Register_Relative_Position(x87TW_0, x87TW_2, x87TagWord, x87TW_3));
 
         mRegisterMapping.insert(x87TW_2, "x87TW_2");
         mRegisterPlaces.insert(x87TW_2, Register_Position(offset, 0, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_2, Register_Relative_Position(x87TW_1, x87TW_3, x87TW_0, x87TW_4));
         mRegisterMapping.insert(x87TW_3, "x87TW_3");
         mRegisterPlaces.insert(x87TW_3, Register_Position(offset++, NextColumnPosition, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_3, Register_Relative_Position(x87TW_2, x87TW_4, x87TW_1, x87TW_5));
 
         mRegisterMapping.insert(x87TW_4, "x87TW_4");
         mRegisterPlaces.insert(x87TW_4, Register_Position(offset, 0, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_4, Register_Relative_Position(x87TW_3, x87TW_5, x87TW_2, x87TW_6));
         mRegisterMapping.insert(x87TW_5, "x87TW_5");
         mRegisterPlaces.insert(x87TW_5, Register_Position(offset++, NextColumnPosition, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_5, Register_Relative_Position(x87TW_4, x87TW_6, x87TW_3, x87TW_7));
 
         mRegisterMapping.insert(x87TW_6, "x87TW_6");
         mRegisterPlaces.insert(x87TW_6, Register_Position(offset, 0, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_6, Register_Relative_Position(x87TW_5, x87TW_7, x87TW_4, x87StatusWord));
         mRegisterMapping.insert(x87TW_7, "x87TW_7");
         mRegisterPlaces.insert(x87TW_7, Register_Position(offset++, NextColumnPosition, 8, 10));
+        mRegisterRelativePlaces.insert(x87TW_7, Register_Relative_Position(x87TW_6, x87StatusWord, x87TW_5, x87StatusWord));
+
 
         offset++;
 
         mRegisterMapping.insert(x87StatusWord, "x87StatusWord");
-        mRegisterPlaces.insert(x87StatusWord, Register_Position(offset++, 0, 14, sizeof(WORD) * 2));
+        mRegisterPlaces.insert(x87StatusWord, Register_Position(offset++, 0, 14, sizeof(uint16_t) * 2));
+        mRegisterRelativePlaces.insert(x87StatusWord, Register_Relative_Position(x87TW_7, x87SW_B));
 
         mRegisterMapping.insert(x87SW_B, "x87SW_B");
         mRegisterPlaces.insert(x87SW_B, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87SW_B, Register_Relative_Position(x87StatusWord, x87SW_C3, x87StatusWord, x87SW_C1));
         mRegisterMapping.insert(x87SW_C3, "x87SW_C3");
         mRegisterPlaces.insert(x87SW_C3, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_C3, Register_Relative_Position(x87SW_B, x87SW_C2, x87StatusWord, x87SW_C0));
         mRegisterMapping.insert(x87SW_C2, "x87SW_C2");
         mRegisterPlaces.insert(x87SW_C2, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_C2, Register_Relative_Position(x87SW_C3, x87SW_C1, x87StatusWord, x87SW_ES));
 
         mRegisterMapping.insert(x87SW_C1, "x87SW_C1");
         mRegisterPlaces.insert(x87SW_C1, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87SW_C1, Register_Relative_Position(x87SW_C2, x87SW_C0, x87SW_B, x87SW_SF));
         mRegisterMapping.insert(x87SW_C0, "x87SW_C0");
         mRegisterPlaces.insert(x87SW_C0, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_C0, Register_Relative_Position(x87SW_C1, x87SW_ES, x87SW_C3, x87SW_P));
         mRegisterMapping.insert(x87SW_ES, "x87SW_ES");
         mRegisterPlaces.insert(x87SW_ES, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_ES, Register_Relative_Position(x87SW_C0, x87SW_SF, x87SW_C2, x87SW_U));
 
         mRegisterMapping.insert(x87SW_SF, "x87SW_SF");
         mRegisterPlaces.insert(x87SW_SF, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87SW_SF, Register_Relative_Position(x87SW_ES, x87SW_P, x87SW_C1, x87SW_O));
         mRegisterMapping.insert(x87SW_P, "x87SW_P");
         mRegisterPlaces.insert(x87SW_P, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_P, Register_Relative_Position(x87SW_SF, x87SW_U, x87SW_C0, x87SW_Z));
         mRegisterMapping.insert(x87SW_U, "x87SW_U");
         mRegisterPlaces.insert(x87SW_U, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_U, Register_Relative_Position(x87SW_P, x87SW_O, x87SW_ES, x87SW_D));
 
         mRegisterMapping.insert(x87SW_O, "x87SW_O");
         mRegisterPlaces.insert(x87SW_O, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87SW_O, Register_Relative_Position(x87SW_U, x87SW_Z, x87SW_SF, x87SW_I));
         mRegisterMapping.insert(x87SW_Z, "x87SW_Z");
         mRegisterPlaces.insert(x87SW_Z, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_Z, Register_Relative_Position(x87SW_O, x87SW_D, x87SW_P, x87SW_TOP));
         mRegisterMapping.insert(x87SW_D, "x87SW_D");
         mRegisterPlaces.insert(x87SW_D, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(x87SW_D, Register_Relative_Position(x87SW_Z, x87SW_I, x87SW_U, x87SW_TOP));
 
         mRegisterMapping.insert(x87SW_I, "x87SW_I");
         mRegisterPlaces.insert(x87SW_I, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87SW_I, Register_Relative_Position(x87SW_D, x87SW_TOP, x87SW_O, x87ControlWord));
         mRegisterMapping.insert(x87SW_TOP, "x87SW_TOP");
         mRegisterPlaces.insert(x87SW_TOP, Register_Position(offset++, 12, 10, 13));
+        mRegisterRelativePlaces.insert(x87SW_TOP, Register_Relative_Position(x87SW_I, x87ControlWord, x87SW_Z, x87ControlWord));
 
         offset++;
 
         mRegisterMapping.insert(x87ControlWord, "x87ControlWord");
-        mRegisterPlaces.insert(x87ControlWord, Register_Position(offset++, 0, 15, sizeof(WORD) * 2));
+        mRegisterPlaces.insert(x87ControlWord, Register_Position(offset++, 0, 15, sizeof(uint16_t) * 2));
+        mRegisterRelativePlaces.insert(x87ControlWord, Register_Relative_Position(x87SW_TOP, x87CW_IC));
 
         mRegisterMapping.insert(x87CW_IC, "x87CW_IC");
         mRegisterPlaces.insert(x87CW_IC, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87CW_IC, Register_Relative_Position(x87ControlWord, x87CW_ZM, x87ControlWord, x87CW_UM));
         mRegisterMapping.insert(x87CW_ZM, "x87CW_ZM");
         mRegisterPlaces.insert(x87CW_ZM, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87CW_ZM, Register_Relative_Position(x87CW_IC, x87CW_PM, x87ControlWord, x87CW_OM));
         mRegisterMapping.insert(x87CW_PM, "x87CW_PM");
         mRegisterPlaces.insert(x87CW_PM, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(x87CW_PM, Register_Relative_Position(x87CW_ZM, x87CW_UM, x87ControlWord, x87CW_PC));
 
         mRegisterMapping.insert(x87CW_UM, "x87CW_UM");
         mRegisterPlaces.insert(x87CW_UM, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87CW_UM, Register_Relative_Position(x87CW_PM, x87CW_OM, x87CW_IC, x87CW_DM));
         mRegisterMapping.insert(x87CW_OM, "x87CW_OM");
         mRegisterPlaces.insert(x87CW_OM, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87CW_OM, Register_Relative_Position(x87CW_UM, x87CW_PC, x87CW_ZM, x87CW_IM));
         mRegisterMapping.insert(x87CW_PC, "x87CW_PC");
         mRegisterPlaces.insert(x87CW_PC, Register_Position(offset++, 25, 10, 14));
+        mRegisterRelativePlaces.insert(x87CW_PC, Register_Relative_Position(x87CW_OM, x87CW_DM, x87CW_PM, x87CW_RC));
 
         mRegisterMapping.insert(x87CW_DM, "x87CW_DM");
         mRegisterPlaces.insert(x87CW_DM, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(x87CW_DM, Register_Relative_Position(x87CW_PC, x87CW_IM, x87CW_UM, MxCsr));
         mRegisterMapping.insert(x87CW_IM, "x87CW_IM");
         mRegisterPlaces.insert(x87CW_IM, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(x87CW_IM, Register_Relative_Position(x87CW_DM, x87CW_RC, x87CW_OM, MxCsr));
         mRegisterMapping.insert(x87CW_RC, "x87CW_RC");
         mRegisterPlaces.insert(x87CW_RC, Register_Position(offset++, 25, 10, 14));
+        mRegisterRelativePlaces.insert(x87CW_RC, Register_Relative_Position(x87CW_IM, MxCsr, x87CW_PC, MxCsr));
 
         offset++;
 
         mRegisterMapping.insert(MxCsr, "MxCsr");
-        mRegisterPlaces.insert(MxCsr, Register_Position(offset++, 0, 6, sizeof(DWORD) * 2));
+        mRegisterPlaces.insert(MxCsr, Register_Position(offset++, 0, 6, sizeof(uint32_t) * 2));
+        mRegisterRelativePlaces.insert(MxCsr, Register_Relative_Position(x87CW_RC, MxCsr_FZ));
 
         mRegisterMapping.insert(MxCsr_FZ, "MxCsr_FZ");
         mRegisterPlaces.insert(MxCsr_FZ, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(MxCsr_FZ, Register_Relative_Position(MxCsr, MxCsr_PM, MxCsr, MxCsr_OM));
         mRegisterMapping.insert(MxCsr_PM, "MxCsr_PM");
         mRegisterPlaces.insert(MxCsr_PM, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_PM, Register_Relative_Position(MxCsr_FZ, MxCsr_UM, MxCsr, MxCsr_ZM));
         mRegisterMapping.insert(MxCsr_UM, "MxCsr_UM");
         mRegisterPlaces.insert(MxCsr_UM, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_UM, Register_Relative_Position(MxCsr_PM, MxCsr_OM, MxCsr, MxCsr_IM));
 
         mRegisterMapping.insert(MxCsr_OM, "MxCsr_OM");
         mRegisterPlaces.insert(MxCsr_OM, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(MxCsr_OM, Register_Relative_Position(MxCsr_UM, MxCsr_ZM, MxCsr_FZ, MxCsr_UE));
         mRegisterMapping.insert(MxCsr_ZM, "MxCsr_ZM");
         mRegisterPlaces.insert(MxCsr_ZM, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_ZM, Register_Relative_Position(MxCsr_OM, MxCsr_IM, MxCsr_PM, MxCsr_PE));
         mRegisterMapping.insert(MxCsr_IM, "MxCsr_IM");
         mRegisterPlaces.insert(MxCsr_IM, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_IM, Register_Relative_Position(MxCsr_ZM, MxCsr_UE, MxCsr_UM, MxCsr_DAZ));
 
         mRegisterMapping.insert(MxCsr_UE, "MxCsr_UE");
         mRegisterPlaces.insert(MxCsr_UE, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(MxCsr_UE, Register_Relative_Position(MxCsr_IM, MxCsr_PE, MxCsr_OM, MxCsr_OE));
         mRegisterMapping.insert(MxCsr_PE, "MxCsr_PE");
         mRegisterPlaces.insert(MxCsr_PE, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_PE, Register_Relative_Position(MxCsr_UE, MxCsr_DAZ, MxCsr_ZM, MxCsr_ZE));
         mRegisterMapping.insert(MxCsr_DAZ, "MxCsr_DAZ");
         mRegisterPlaces.insert(MxCsr_DAZ, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_DAZ, Register_Relative_Position(MxCsr_PE, MxCsr_OE, MxCsr_IM, MxCsr_DE));
 
         mRegisterMapping.insert(MxCsr_OE, "MxCsr_OE");
         mRegisterPlaces.insert(MxCsr_OE, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(MxCsr_OE, Register_Relative_Position(MxCsr_DAZ, MxCsr_ZE, MxCsr_UE, MxCsr_IE));
         mRegisterMapping.insert(MxCsr_ZE, "MxCsr_ZE");
         mRegisterPlaces.insert(MxCsr_ZE, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_ZE, Register_Relative_Position(MxCsr_OE, MxCsr_DE, MxCsr_PE, MxCsr_DM));
         mRegisterMapping.insert(MxCsr_DE, "MxCsr_DE");
         mRegisterPlaces.insert(MxCsr_DE, Register_Position(offset++, 25, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_DE, Register_Relative_Position(MxCsr_ZE, MxCsr_IE, MxCsr_DAZ, MxCsr_RC));
 
         mRegisterMapping.insert(MxCsr_IE, "MxCsr_IE");
         mRegisterPlaces.insert(MxCsr_IE, Register_Position(offset, 0, 9, 1));
+        mRegisterRelativePlaces.insert(MxCsr_IE, Register_Relative_Position(MxCsr_DE, MxCsr_DM, MxCsr_OE, XMM0));
         mRegisterMapping.insert(MxCsr_DM, "MxCsr_DM");
         mRegisterPlaces.insert(MxCsr_DM, Register_Position(offset, 12, 10, 1));
+        mRegisterRelativePlaces.insert(MxCsr_DM, Register_Relative_Position(MxCsr_IE, MxCsr_RC, MxCsr_ZE, XMM0));
         mRegisterMapping.insert(MxCsr_RC, "MxCsr_RC");
         mRegisterPlaces.insert(MxCsr_RC, Register_Position(offset++, 25, 10, 19));
-
-        offset++;
-
-        mRegisterMapping.insert(MM0, "MM0");
-        mRegisterPlaces.insert(MM0, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM1, "MM1");
-        mRegisterPlaces.insert(MM1, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM2, "MM2");
-        mRegisterPlaces.insert(MM2, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM3, "MM3");
-        mRegisterPlaces.insert(MM3, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM4, "MM4");
-        mRegisterPlaces.insert(MM4, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM5, "MM5");
-        mRegisterPlaces.insert(MM5, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM6, "MM6");
-        mRegisterPlaces.insert(MM6, Register_Position(offset++, 0, 4, 8 * 2));
-        mRegisterMapping.insert(MM7, "MM7");
-        mRegisterPlaces.insert(MM7, Register_Position(offset++, 0, 4, 8 * 2));
+        mRegisterRelativePlaces.insert(MxCsr_RC, Register_Relative_Position(MxCsr_DM, XMM0, MxCsr_DE, XMM0));
 
         offset++;
 
         mRegisterMapping.insert(XMM0, "XMM0");
         mRegisterPlaces.insert(XMM0, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM0, Register_Relative_Position(MxCsr_RC, XMM1));
         mRegisterMapping.insert(XMM1, "XMM1");
         mRegisterPlaces.insert(XMM1, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM1, Register_Relative_Position(XMM0, XMM2));
         mRegisterMapping.insert(XMM2, "XMM2");
         mRegisterPlaces.insert(XMM2, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM2, Register_Relative_Position(XMM1, XMM3));
         mRegisterMapping.insert(XMM3, "XMM3");
         mRegisterPlaces.insert(XMM3, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM3, Register_Relative_Position(XMM2, XMM4));
         mRegisterMapping.insert(XMM4, "XMM4");
         mRegisterPlaces.insert(XMM4, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM4, Register_Relative_Position(XMM3, XMM5));
         mRegisterMapping.insert(XMM5, "XMM5");
         mRegisterPlaces.insert(XMM5, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM5, Register_Relative_Position(XMM4, XMM6));
         mRegisterMapping.insert(XMM6, "XMM6");
         mRegisterPlaces.insert(XMM6, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM6, Register_Relative_Position(XMM5, XMM7));
+#if defined(_WIN64) || defined(__x86_64__)
         mRegisterMapping.insert(XMM7, "XMM7");
         mRegisterPlaces.insert(XMM7, Register_Position(offset++, 0, 6, 16 * 2));
-#ifdef _WIN64
+        mRegisterRelativePlaces.insert(XMM7, Register_Relative_Position(XMM6, XMM8));
         mRegisterMapping.insert(XMM8, "XMM8");
         mRegisterPlaces.insert(XMM8, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM8, Register_Relative_Position(XMM7, XMM9));
         mRegisterMapping.insert(XMM9, "XMM9");
         mRegisterPlaces.insert(XMM9, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM9, Register_Relative_Position(XMM8, XMM10));
         mRegisterMapping.insert(XMM10, "XMM10");
         mRegisterPlaces.insert(XMM10, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM10, Register_Relative_Position(XMM9, XMM11));
         mRegisterMapping.insert(XMM11, "XMM11");
         mRegisterPlaces.insert(XMM11, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM11, Register_Relative_Position(XMM10, XMM12));
         mRegisterMapping.insert(XMM12, "XMM12");
         mRegisterPlaces.insert(XMM12, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM12, Register_Relative_Position(XMM11, XMM13));
         mRegisterMapping.insert(XMM13, "XMM13");
         mRegisterPlaces.insert(XMM13, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM13, Register_Relative_Position(XMM12, XMM14));
         mRegisterMapping.insert(XMM14, "XMM14");
         mRegisterPlaces.insert(XMM14, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM14, Register_Relative_Position(XMM13, XMM15));
         mRegisterMapping.insert(XMM15, "XMM15");
         mRegisterPlaces.insert(XMM15, Register_Position(offset++, 0, 6, 16 * 2));
-#endif
+        mRegisterRelativePlaces.insert(XMM15, Register_Relative_Position(XMM14, (mAVX512RegistersShown ? XMM16 : DR0)));
+        if(mAVX512RegistersShown)
+        {
+            offset++;
 
-        offset++;
-
-        mRegisterMapping.insert(YMM0, "YMM0");
-        mRegisterPlaces.insert(YMM0, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM1, "YMM1");
-        mRegisterPlaces.insert(YMM1, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM2, "YMM2");
-        mRegisterPlaces.insert(YMM2, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM3, "YMM3");
-        mRegisterPlaces.insert(YMM3, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM4, "YMM4");
-        mRegisterPlaces.insert(YMM4, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM5, "YMM5");
-        mRegisterPlaces.insert(YMM5, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM6, "YMM6");
-        mRegisterPlaces.insert(YMM6, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM7, "YMM7");
-        mRegisterPlaces.insert(YMM7, Register_Position(offset++, 0, 6, 32 * 2));
-#ifdef _WIN64
-        mRegisterMapping.insert(YMM8, "YMM8");
-        mRegisterPlaces.insert(YMM8, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM9, "YMM9");
-        mRegisterPlaces.insert(YMM9, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM10, "YMM10");
-        mRegisterPlaces.insert(YMM10, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM11, "YMM11");
-        mRegisterPlaces.insert(YMM11, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM12, "YMM12");
-        mRegisterPlaces.insert(YMM12, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM13, "YMM13");
-        mRegisterPlaces.insert(YMM13, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM14, "YMM14");
-        mRegisterPlaces.insert(YMM14, Register_Position(offset++, 0, 6, 32 * 2));
-        mRegisterMapping.insert(YMM15, "YMM15");
-        mRegisterPlaces.insert(YMM15, Register_Position(offset++, 0, 6, 32 * 2));
+            mRegisterMapping.insert(XMM16, "XMM16");
+            mRegisterPlaces.insert(XMM16, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM16, Register_Relative_Position(XMM15, XMM17));
+            mRegisterMapping.insert(XMM17, "XMM17");
+            mRegisterPlaces.insert(XMM17, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM17, Register_Relative_Position(XMM16, XMM18));
+            mRegisterMapping.insert(XMM18, "XMM18");
+            mRegisterPlaces.insert(XMM18, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM18, Register_Relative_Position(XMM17, XMM19));
+            mRegisterMapping.insert(XMM19, "XMM19");
+            mRegisterPlaces.insert(XMM19, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM19, Register_Relative_Position(XMM18, XMM20));
+            mRegisterMapping.insert(XMM20, "XMM20");
+            mRegisterPlaces.insert(XMM20, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM20, Register_Relative_Position(XMM19, XMM21));
+            mRegisterMapping.insert(XMM21, "XMM21");
+            mRegisterPlaces.insert(XMM21, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM21, Register_Relative_Position(XMM20, XMM22));
+            mRegisterMapping.insert(XMM22, "XMM22");
+            mRegisterPlaces.insert(XMM22, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM22, Register_Relative_Position(XMM21, XMM23));
+            mRegisterMapping.insert(XMM23, "XMM23");
+            mRegisterPlaces.insert(XMM23, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM23, Register_Relative_Position(XMM22, XMM24));
+            mRegisterMapping.insert(XMM24, "XMM24");
+            mRegisterPlaces.insert(XMM24, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM24, Register_Relative_Position(XMM23, XMM25));
+            mRegisterMapping.insert(XMM25, "XMM25");
+            mRegisterPlaces.insert(XMM25, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM25, Register_Relative_Position(XMM24, XMM26));
+            mRegisterMapping.insert(XMM26, "XMM26");
+            mRegisterPlaces.insert(XMM26, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM26, Register_Relative_Position(XMM25, XMM27));
+            mRegisterMapping.insert(XMM27, "XMM27");
+            mRegisterPlaces.insert(XMM27, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM27, Register_Relative_Position(XMM26, XMM28));
+            mRegisterMapping.insert(XMM28, "XMM28");
+            mRegisterPlaces.insert(XMM28, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM28, Register_Relative_Position(XMM27, XMM29));
+            mRegisterMapping.insert(XMM29, "XMM29");
+            mRegisterPlaces.insert(XMM29, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM29, Register_Relative_Position(XMM28, XMM30));
+            mRegisterMapping.insert(XMM30, "XMM30");
+            mRegisterPlaces.insert(XMM30, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM30, Register_Relative_Position(XMM29, XMM31));
+            mRegisterMapping.insert(XMM31, "XMM31");
+            mRegisterPlaces.insert(XMM31, Register_Position(offset++, 0, 6, 16 * 2));
+            mRegisterRelativePlaces.insert(XMM31, Register_Relative_Position(XMM30, K0));
+        }
+#else
+        mRegisterMapping.insert(XMM7, "XMM7");
+        mRegisterPlaces.insert(XMM7, Register_Position(offset++, 0, 6, 16 * 2));
+        mRegisterRelativePlaces.insert(XMM7, Register_Relative_Position(XMM6, (mAVX512RegistersShown ? K0 : DR0)));
 #endif
+        if(mAVX512RegistersShown)
+        {
+            offset++;
+
+            mRegisterMapping.insert(K0, "K0");
+            mRegisterPlaces.insert(K0, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K0, Register_Relative_Position(ArchValue(XMM7, XMM31), K1));
+            mRegisterMapping.insert(K1, "K1");
+            mRegisterPlaces.insert(K1, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K1, Register_Relative_Position(K0, K2));
+            mRegisterMapping.insert(K2, "K2");
+            mRegisterPlaces.insert(K2, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K2, Register_Relative_Position(K1, K3));
+            mRegisterMapping.insert(K3, "K3");
+            mRegisterPlaces.insert(K3, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K3, Register_Relative_Position(K2, K4));
+            mRegisterMapping.insert(K4, "K4");
+            mRegisterPlaces.insert(K4, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K4, Register_Relative_Position(K3, K5));
+            mRegisterMapping.insert(K5, "K5");
+            mRegisterPlaces.insert(K5, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K5, Register_Relative_Position(K4, K6));
+            mRegisterMapping.insert(K6, "K6");
+            mRegisterPlaces.insert(K6, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K6, Register_Relative_Position(K5, K7));
+            mRegisterMapping.insert(K7, "K7");
+            mRegisterPlaces.insert(K7, Register_Position(offset++, 0, 4, 16 * 2));
+            mRegisterRelativePlaces.insert(K7, Register_Relative_Position(K6, DR0));
+        }
+    }
+    else
+    {
+        mRegisterRelativePlaces.insert(CS, Register_Relative_Position(DS, SS, ES, DR0));
+        mRegisterRelativePlaces.insert(SS, Register_Relative_Position(CS, DR0, DS, DR0));
     }
 
     offset++;
+
+    if(mShowFpu)
+    {
+        mRegisterRelativePlaces.insert(DR0, Register_Relative_Position((mAVX512RegistersShown ? K7 : ArchValue(XMM7, XMM15)), DR1));
+    }
+    else
+    {
+        mRegisterRelativePlaces.insert(DR0, Register_Relative_Position(SS, DR1));
+    }
 
     mRegisterMapping.insert(DR0, "DR0");
     mRegisterPlaces.insert(DR0, Register_Position(offset++, 0, 4, sizeof(duint) * 2));
     mRegisterMapping.insert(DR1, "DR1");
     mRegisterPlaces.insert(DR1, Register_Position(offset++, 0, 4, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(DR1, Register_Relative_Position(DR0, DR2));
     mRegisterMapping.insert(DR2, "DR2");
     mRegisterPlaces.insert(DR2, Register_Position(offset++, 0, 4, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(DR2, Register_Relative_Position(DR1, DR3));
     mRegisterMapping.insert(DR3, "DR3");
     mRegisterPlaces.insert(DR3, Register_Position(offset++, 0, 4, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(DR3, Register_Relative_Position(DR2, DR6));
     mRegisterMapping.insert(DR6, "DR6");
     mRegisterPlaces.insert(DR6, Register_Position(offset++, 0, 4, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(DR6, Register_Relative_Position(DR3, DR7));
     mRegisterMapping.insert(DR7, "DR7");
     mRegisterPlaces.insert(DR7, Register_Position(offset++, 0, 4, sizeof(duint) * 2));
+    mRegisterRelativePlaces.insert(DR7, Register_Relative_Position(DR6, UNKNOWN));
 
     mRowsNeeded = offset + 1;
-}
 
-static QAction* setupAction(const QIcon & icon, const QString & text, RegistersView* this_object)
-{
-    QAction* action = new QAction(icon, text, this_object);
-    action->setShortcutContext(Qt::WidgetShortcut);
-    this_object->addAction(action);
-    return action;
-}
-
-static QAction* setupAction(const QString & text, RegistersView* this_object)
-{
-    QAction* action = new QAction(text, this_object);
-    action->setShortcutContext(Qt::WidgetShortcut);
-    this_object->addAction(action);
-    return action;
-}
-
-RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollOffset(0), mParent(parent)
-{
-    setWindowTitle("Registers");
-    mChangeViewButton = NULL;
-    connect(Bridge::getBridge(), SIGNAL(close()), this, SLOT(onClose()));
-    switch(ConfigUint("Gui", "SIMDRegistersDisplayMode"))
+    // Discard updates for registers that are no longer mapped: the loop in setRegisters() only
+    // visits keys present in mRegisterMapping and cannot drop them once the register set shrinks.
+    for(auto it = mRegisterUpdates.begin(); it != mRegisterUpdates.end();)
     {
-    case 0:
-        wSIMDRegDispMode = SIMD_REG_DISP_HEX;
-        break;
-    case 1:
-        wSIMDRegDispMode = SIMD_REG_DISP_FLOAT;
-        break;
-    case 2:
-        wSIMDRegDispMode = SIMD_REG_DISP_DOUBLE;
-        break;
-    case 3:
-        wSIMDRegDispMode = SIMD_REG_DISP_WORD_SIGNED;
-        break;
-    case 4:
-        wSIMDRegDispMode = SIMD_REG_DISP_DWORD_SIGNED;
-        break;
-    case 5:
-        wSIMDRegDispMode = SIMD_REG_DISP_QWORD_SIGNED;
-        break;
-    case 6:
-        wSIMDRegDispMode = SIMD_REG_DISP_WORD_UNSIGNED;
-        break;
-    case 7:
-        wSIMDRegDispMode = SIMD_REG_DISP_DWORD_UNSIGNED;
-        break;
-    case 8:
-        wSIMDRegDispMode = SIMD_REG_DISP_QWORD_UNSIGNED;
-        break;
-    case 9:
-        wSIMDRegDispMode = SIMD_REG_DISP_WORD_HEX;
-        break;
-    case 10:
-        wSIMDRegDispMode = SIMD_REG_DISP_DWORD_HEX;
-        break;
-    case 11:
-        wSIMDRegDispMode = SIMD_REG_DISP_QWORD_HEX;
-        break;
+        if(!mRegisterMapping.contains(*it))
+            it = mRegisterUpdates.erase(it);
+        else
+            ++it;
     }
 
-    // precreate ContextMenu Actions
-    wCM_Increment = setupAction(DIcon("register_inc.png"), tr("Increment"), this);
-    wCM_Decrement = setupAction(DIcon("register_dec.png"), tr("Decrement"), this);
-    wCM_Zero = setupAction(DIcon("register_zero.png"), tr("Zero"), this);
-    wCM_SetToOne = setupAction(DIcon("register_one.png"), tr("Set to 1"), this);
-    wCM_Modify = new QAction(DIcon("register_edit.png"), tr("Modify value"), this);
-    wCM_Modify->setShortcut(QKeySequence(Qt::Key_Enter));
-    wCM_ToggleValue = setupAction(DIcon("register_toggle.png"), tr("Toggle"), this);
-    wCM_Undo = setupAction(DIcon("undo.png"), tr("Undo"), this);
-    wCM_CopyToClipboard = setupAction(DIcon("copy.png"), tr("Copy value to clipboard"), this);
-    wCM_CopySymbolToClipboard = setupAction(DIcon("pdb.png"), tr("Copy Symbol Value to Clipboard"), this);
-    wCM_CopyAll = setupAction(DIcon("copy-alt.png"), tr("Copy all registers"), this);
-    wCM_FollowInDisassembly = new QAction(DIcon(QString("processor%1.png").arg(ArchValue("32", "64"))), tr("Follow in Disassembler"), this);
-    wCM_FollowInDump = new QAction(DIcon("dump.png"), tr("Follow in Dump"), this);
-    wCM_FollowInStack = new QAction(DIcon("stack.png"), tr("Follow in Stack"), this);
-    wCM_FollowInMemoryMap = new QAction(DIcon("memmap_find_address_page"), tr("Follow in Memory Map"), this);
-    wCM_Incrementx87Stack = setupAction(DIcon("arrow-small-down.png"), tr("Increment x87 Stack"), this);
-    wCM_Decrementx87Stack = setupAction(DIcon("arrow-small-up.png"), tr("Decrement x87 Stack"), this);
-    wCM_ChangeFPUView = new QAction(DIcon("change-view.png"), tr("Change view"), this);
-    wCM_IncrementPtrSize = setupAction(DIcon("register_inc.png"), ArchValue(tr("Increase 4"), tr("Increase 8")), this);
-    wCM_DecrementPtrSize = setupAction(DIcon("register_dec.png"), ArchValue(tr("Decrease 4"), tr("Decrease 8")), this);
-    wCM_Push = setupAction(DIcon("arrow-small-down.png"), tr("Push"), this);
-    wCM_Pop = setupAction(DIcon("arrow-small-up.png"), tr("Pop"), this);
-    wCM_Highlight = setupAction(DIcon("highlight.png"), tr("Highlight"), this);
-    mSwitchSIMDDispMode = new QMenu(tr("Change SIMD Register Display Mode"), this);
-    mSwitchSIMDDispMode->setIcon(DIcon("simdmode.png"));
-    SIMDHex = new QAction(tr("Hexadecimal"), mSwitchSIMDDispMode);
-    SIMDFloat = new QAction(tr("Float"), mSwitchSIMDDispMode);
-    SIMDDouble = new QAction(tr("Double"), mSwitchSIMDDispMode);
-    SIMDSWord = new QAction(tr("Signed Word"), mSwitchSIMDDispMode);
-    SIMDSDWord = new QAction(tr("Signed DWord"), mSwitchSIMDDispMode);
-    SIMDSQWord = new QAction(tr("Signed QWord"), mSwitchSIMDDispMode);
-    SIMDUWord = new QAction(tr("Unsigned Word"), mSwitchSIMDDispMode);
-    SIMDUDWord = new QAction(tr("Unsigned DWord"), mSwitchSIMDDispMode);
-    SIMDUQWord = new QAction(tr("Unsigned QWord"), mSwitchSIMDDispMode);
-    SIMDHWord = new QAction(tr("Hexadecimal Word"), mSwitchSIMDDispMode);
-    SIMDHDWord = new QAction(tr("Hexadecimal DWord"), mSwitchSIMDDispMode);
-    SIMDHQWord = new QAction(tr("Hexadecimal QWord"), mSwitchSIMDDispMode);
-    connect(SIMDHex, SIGNAL(triggered()), this, SLOT(onSIMDHex()));
-    connect(SIMDFloat, SIGNAL(triggered()), this, SLOT(onSIMDFloat()));
-    connect(SIMDDouble, SIGNAL(triggered()), this, SLOT(onSIMDDouble()));
-    connect(SIMDSWord, SIGNAL(triggered()), this, SLOT(onSIMDSWord()));
-    connect(SIMDUWord, SIGNAL(triggered()), this, SLOT(onSIMDUWord()));
-    connect(SIMDHWord, SIGNAL(triggered()), this, SLOT(onSIMDHWord()));
-    connect(SIMDSDWord, SIGNAL(triggered()), this, SLOT(onSIMDSDWord()));
-    connect(SIMDUDWord, SIGNAL(triggered()), this, SLOT(onSIMDUDWord()));
-    connect(SIMDHDWord, SIGNAL(triggered()), this, SLOT(onSIMDHDWord()));
-    connect(SIMDSQWord, SIGNAL(triggered()), this, SLOT(onSIMDSQWord()));
-    connect(SIMDUQWord, SIGNAL(triggered()), this, SLOT(onSIMDUQWord()));
-    connect(SIMDHQWord, SIGNAL(triggered()), this, SLOT(onSIMDHQWord()));
-    SIMDHex->setCheckable(true);
-    SIMDFloat->setCheckable(true);
-    SIMDDouble->setCheckable(true);
-    SIMDSWord->setCheckable(true);
-    SIMDUWord->setCheckable(true);
-    SIMDHWord->setCheckable(true);
-    SIMDSDWord->setCheckable(true);
-    SIMDUDWord->setCheckable(true);
-    SIMDHDWord->setCheckable(true);
-    SIMDSQWord->setCheckable(true);
-    SIMDUQWord->setCheckable(true);
-    SIMDHQWord->setCheckable(true);
-    SIMDHex->setChecked(true);
-    SIMDFloat->setChecked(false);
-    SIMDDouble->setChecked(false);
-    SIMDSWord->setChecked(false);
-    SIMDUWord->setChecked(true);
-    SIMDHWord->setChecked(false);
-    SIMDSDWord->setChecked(false);
-    SIMDUDWord->setChecked(false);
-    SIMDHDWord->setChecked(false);
-    SIMDSQWord->setChecked(false);
-    SIMDUQWord->setChecked(false);
-    SIMDHQWord->setChecked(false);
-    mSwitchSIMDDispMode->addAction(SIMDHex);
-    mSwitchSIMDDispMode->addAction(SIMDFloat);
-    mSwitchSIMDDispMode->addAction(SIMDDouble);
-    mSwitchSIMDDispMode->addAction(SIMDSWord);
-    mSwitchSIMDDispMode->addAction(SIMDSDWord);
-    mSwitchSIMDDispMode->addAction(SIMDSQWord);
-    mSwitchSIMDDispMode->addAction(SIMDUWord);
-    mSwitchSIMDDispMode->addAction(SIMDUDWord);
-    mSwitchSIMDDispMode->addAction(SIMDUQWord);
-    mSwitchSIMDDispMode->addAction(SIMDHWord);
-    mSwitchSIMDDispMode->addAction(SIMDHDWord);
-    mSwitchSIMDDispMode->addAction(SIMDHQWord);
+    if(QAccessible::isActive() && isVisible())
+    {
+        QAccessibleEvent reorderEvent(static_cast<RegistersView*>(this), QAccessible::ObjectReorder);
+        QAccessible::updateAccessibility(&reorderEvent);
+    }
+}
+
+RegistersView::REGDUMP_EXTENDED RegistersView::expandContext(const REGDUMP* reg)
+{
+    RegistersView::REGDUMP_EXTENDED value;
+    value.regcontext.cax = reg->regcontext.cax;
+    value.regcontext.ccx = reg->regcontext.ccx;
+    value.regcontext.cdx = reg->regcontext.cdx;
+    value.regcontext.cbx = reg->regcontext.cbx;
+    value.regcontext.csp = reg->regcontext.csp;
+    value.regcontext.cbp = reg->regcontext.cbp;
+    value.regcontext.csi = reg->regcontext.csi;
+    value.regcontext.cdi = reg->regcontext.cdi;
+#if defined(_WIN64) || defined(__x86_64__)
+    value.regcontext.r8 = reg->regcontext.r8;
+    value.regcontext.r9 = reg->regcontext.r9;
+    value.regcontext.r10 = reg->regcontext.r10;
+    value.regcontext.r11 = reg->regcontext.r11;
+    value.regcontext.r12 = reg->regcontext.r12;
+    value.regcontext.r13 = reg->regcontext.r13;
+    value.regcontext.r14 = reg->regcontext.r14;
+    value.regcontext.r15 = reg->regcontext.r15;
+#endif //defined(_WIN64) || defined(__x86_64__)
+    value.regcontext.cip = reg->regcontext.cip;
+    value.regcontext.eflags = reg->regcontext.eflags;
+    value.regcontext.gs = reg->regcontext.gs;
+    value.regcontext.fs = reg->regcontext.fs;
+    value.regcontext.es = reg->regcontext.es;
+    value.regcontext.ds = reg->regcontext.ds;
+    value.regcontext.cs = reg->regcontext.cs;
+    value.regcontext.ss = reg->regcontext.ss;
+    value.regcontext.dr0 = reg->regcontext.dr0;
+    value.regcontext.dr1 = reg->regcontext.dr1;
+    value.regcontext.dr2 = reg->regcontext.dr2;
+    value.regcontext.dr3 = reg->regcontext.dr3;
+    value.regcontext.dr6 = reg->regcontext.dr6;
+    value.regcontext.dr7 = reg->regcontext.dr7;
+    value.regcontext.x87fpu = reg->regcontext.x87fpu;
+    value.regcontext.MxCsr = reg->regcontext.MxCsr;
+    memcpy(value.regcontext.RegisterArea, reg->regcontext.RegisterArea, sizeof(value.regcontext.RegisterArea));
+    YMMREGISTER zeroYMM;
+    memset(&zeroYMM, 0, sizeof(zeroYMM));
+    for(int i = 0; i < ArchValue(8, 16); i++)
+    {
+        value.regcontext.ZmmRegisters[i].Low = reg->regcontext.YmmRegisters[i];
+        value.regcontext.ZmmRegisters[i].High = zeroYMM;
+    }
+#if defined(_WIN64) || defined(__x86_64__)
+    // ZMM16-ZMM31
+    memset(&value.regcontext.ZmmRegisters[16], 0, sizeof(ZMMREGISTER) * 16);
+#endif
+    memset(&value.regcontext.Opmask, 0, sizeof(value.regcontext.Opmask));
+    value.flags = reg->flags;
+    memcpy(value.x87FPURegisters, reg->x87FPURegisters, sizeof(value.x87FPURegisters));
+    value.MxCsrFields = reg->MxCsrFields;
+    value.x87StatusWordFields = reg->x87StatusWordFields;
+    value.x87ControlWordFields = reg->x87ControlWordFields;
+    value.lastError = reg->lastError;
+    value.lastStatus = reg->lastStatus;
+    return value;
+}
+
+#ifndef MXCSRFLAG_IE
+#define MXCSRFLAG_IE 0x1
+#define MXCSRFLAG_DE 0x2
+#define MXCSRFLAG_ZE 0x4
+#define MXCSRFLAG_OE 0x8
+#define MXCSRFLAG_UE 0x10
+#define MXCSRFLAG_PE 0x20
+#define MXCSRFLAG_DAZ 0x40
+#define MXCSRFLAG_IM 0x80
+#define MXCSRFLAG_DM 0x100
+#define MXCSRFLAG_ZM 0x200
+#define MXCSRFLAG_OM 0x400
+#define MXCSRFLAG_UM 0x800
+#define MXCSRFLAG_PM 0x1000
+#define MXCSRFLAG_FZ 0x8000
+#endif
+
+static void GetMxCsrFields(MXCSRFIELDS* MxCsrFields, uint32_t MxCsr)
+{
+    MxCsrFields->IE = ((MxCsr & MXCSRFLAG_IE) != 0);
+    MxCsrFields->DE = ((MxCsr & MXCSRFLAG_DE) != 0);
+    MxCsrFields->ZE = ((MxCsr & MXCSRFLAG_ZE) != 0);
+    MxCsrFields->OE = ((MxCsr & MXCSRFLAG_OE) != 0);
+    MxCsrFields->UE = ((MxCsr & MXCSRFLAG_UE) != 0);
+    MxCsrFields->PE = ((MxCsr & MXCSRFLAG_PE) != 0);
+    MxCsrFields->DAZ = ((MxCsr & MXCSRFLAG_DAZ) != 0);
+    MxCsrFields->IM = ((MxCsr & MXCSRFLAG_IM) != 0);
+    MxCsrFields->DM = ((MxCsr & MXCSRFLAG_DM) != 0);
+    MxCsrFields->ZM = ((MxCsr & MXCSRFLAG_ZM) != 0);
+    MxCsrFields->OM = ((MxCsr & MXCSRFLAG_OM) != 0);
+    MxCsrFields->UM = ((MxCsr & MXCSRFLAG_UM) != 0);
+    MxCsrFields->PM = ((MxCsr & MXCSRFLAG_PM) != 0);
+    MxCsrFields->FZ = ((MxCsr & MXCSRFLAG_FZ) != 0);
+
+    MxCsrFields->RC = (MxCsr & 0x6000) >> 13;
+}
+
+#ifndef x87CONTROLWORD_FLAG_IM
+#define x87CONTROLWORD_FLAG_IM 0x1
+#define x87CONTROLWORD_FLAG_DM 0x2
+#define x87CONTROLWORD_FLAG_ZM 0x4
+#define x87CONTROLWORD_FLAG_OM 0x8
+#define x87CONTROLWORD_FLAG_UM 0x10
+#define x87CONTROLWORD_FLAG_PM 0x20
+#define x87CONTROLWORD_FLAG_IEM 0x80
+#define x87CONTROLWORD_FLAG_IC 0x1000
+#endif
+
+static void Getx87ControlWordFields(X87CONTROLWORDFIELDS* x87ControlWordFields, uint16_t ControlWord)
+{
+    x87ControlWordFields->IM = ((ControlWord & x87CONTROLWORD_FLAG_IM) != 0);
+    x87ControlWordFields->DM = ((ControlWord & x87CONTROLWORD_FLAG_DM) != 0);
+    x87ControlWordFields->ZM = ((ControlWord & x87CONTROLWORD_FLAG_ZM) != 0);
+    x87ControlWordFields->OM = ((ControlWord & x87CONTROLWORD_FLAG_OM) != 0);
+    x87ControlWordFields->UM = ((ControlWord & x87CONTROLWORD_FLAG_UM) != 0);
+    x87ControlWordFields->PM = ((ControlWord & x87CONTROLWORD_FLAG_PM) != 0);
+    x87ControlWordFields->IEM = ((ControlWord & x87CONTROLWORD_FLAG_IEM) != 0);
+    x87ControlWordFields->IC = ((ControlWord & x87CONTROLWORD_FLAG_IC) != 0);
+
+    x87ControlWordFields->RC = ((ControlWord & 0xC00) >> 10);
+    x87ControlWordFields->PC = ((ControlWord & 0x300) >> 8);
+}
+
+#ifndef x87STATUSWORD_FLAG_I
+#define x87STATUSWORD_FLAG_I 0x1
+#define x87STATUSWORD_FLAG_D 0x2
+#define x87STATUSWORD_FLAG_Z 0x4
+#define x87STATUSWORD_FLAG_O 0x8
+#define x87STATUSWORD_FLAG_U 0x10
+#define x87STATUSWORD_FLAG_P 0x20
+#define x87STATUSWORD_FLAG_SF 0x40
+#define x87STATUSWORD_FLAG_ES 0x80
+#define x87STATUSWORD_FLAG_C0 0x100
+#define x87STATUSWORD_FLAG_C1 0x200
+#define x87STATUSWORD_FLAG_C2 0x400
+#define x87STATUSWORD_FLAG_C3 0x4000
+#define x87STATUSWORD_FLAG_B 0x8000
+#endif
+
+static void Getx87StatusWordFields(X87STATUSWORDFIELDS* x87StatusWordFields, uint16_t StatusWord)
+{
+    x87StatusWordFields->I = ((StatusWord & x87STATUSWORD_FLAG_I) != 0);
+    x87StatusWordFields->D = ((StatusWord & x87STATUSWORD_FLAG_D) != 0);
+    x87StatusWordFields->Z = ((StatusWord & x87STATUSWORD_FLAG_Z) != 0);
+    x87StatusWordFields->O = ((StatusWord & x87STATUSWORD_FLAG_O) != 0);
+    x87StatusWordFields->U = ((StatusWord & x87STATUSWORD_FLAG_U) != 0);
+    x87StatusWordFields->P = ((StatusWord & x87STATUSWORD_FLAG_P) != 0);
+    x87StatusWordFields->SF = ((StatusWord & x87STATUSWORD_FLAG_SF) != 0);
+    x87StatusWordFields->ES = ((StatusWord & x87STATUSWORD_FLAG_ES) != 0);
+    x87StatusWordFields->C0 = ((StatusWord & x87STATUSWORD_FLAG_C0) != 0);
+    x87StatusWordFields->C1 = ((StatusWord & x87STATUSWORD_FLAG_C1) != 0);
+    x87StatusWordFields->C2 = ((StatusWord & x87STATUSWORD_FLAG_C2) != 0);
+    x87StatusWordFields->C3 = ((StatusWord & x87STATUSWORD_FLAG_C3) != 0);
+    x87StatusWordFields->B = ((StatusWord & x87STATUSWORD_FLAG_B) != 0);
+
+    x87StatusWordFields->TOP = ((StatusWord & 0x3800) >> 11);
+}
+
+// Definitions From TitanEngine
+#define Getx87r0PositionInRegisterArea(STInTopStack) ((8 - STInTopStack) % 8)
+#define Calculatex87registerPositionInRegisterArea(x87r0_position, index) (((x87r0_position + index) % 8))
+#define GetRegisterAreaOf87register(register_area, x87r0_position, index) (((char *) register_area) + 10 * Calculatex87registerPositionInRegisterArea(x87r0_position, index) )
+#define GetSTValueFromIndex(x87r0_position, index) ((x87r0_position + index) % 8)
+
+RegistersView::REGDUMP_EXTENDED RegistersView::expandContext(const REGDUMP_AVX512* reg)
+{
+    RegistersView::REGDUMP_EXTENDED value;
+    static_assert(std::is_same < decltype(value.regcontext), decltype(reg->regcontext) > (), "Type must match");
+    memcpy(&value.regcontext, &reg->regcontext, sizeof(value.regcontext));
+
+    duint cflags = value.regcontext.eflags;
+    value.flags.c = (cflags & (1 << 0)) != 0;
+    value.flags.p = (cflags & (1 << 2)) != 0;
+    value.flags.a = (cflags & (1 << 4)) != 0;
+    value.flags.z = (cflags & (1 << 6)) != 0;
+    value.flags.s = (cflags & (1 << 7)) != 0;
+    value.flags.t = (cflags & (1 << 8)) != 0;
+    value.flags.i = (cflags & (1 << 9)) != 0;
+    value.flags.d = (cflags & (1 << 10)) != 0;
+    value.flags.o = (cflags & (1 << 11)) != 0;
+
+    GetMxCsrFields(&(value.MxCsrFields), value.regcontext.MxCsr);
+    Getx87ControlWordFields(&(value.x87ControlWordFields), value.regcontext.x87fpu.ControlWord);
+    Getx87StatusWordFields(&(value.x87StatusWordFields), value.regcontext.x87fpu.StatusWord);
+
+    uint32_t x87r0_position = Getx87r0PositionInRegisterArea(value.x87StatusWordFields.TOP);
+    for(int i = 0; i < 8; i++)
+    {
+        memcpy(value.x87FPURegisters[i].data, GetRegisterAreaOf87register(value.regcontext.RegisterArea, x87r0_position, i), 10);
+        value.x87FPURegisters[i].st_value = GetSTValueFromIndex(x87r0_position, i);
+        value.x87FPURegisters[i].tag = (int)((value.regcontext.x87fpu.TagWord >> (i * 2)) & 0x3);
+    }
+
+#ifdef X64DBG
+    value.lastError.code = reg->lastError;
+    char fmtString[64] = "";
+    auto pStringFormatInline = DbgFunctions()->StringFormatInline; // When called before dbgfunctionsinit() this can be NULL!
+    if(pStringFormatInline && sprintf_s(fmtString, _TRUNCATE, "{winerrorname@%X}", value.lastError.code) != -1)
+    {
+        pStringFormatInline(fmtString, sizeof(value.lastError.name), value.lastError.name);
+    }
+    else
+    {
+        memset(value.lastError.name, 0, sizeof(value.lastError.name));
+    }
+    value.lastStatus.code = reg->lastStatus;
+    if(pStringFormatInline && sprintf_s(fmtString, _TRUNCATE, "{ntstatusname@%X}", value.lastStatus.code) != -1)
+    {
+        pStringFormatInline(fmtString, sizeof(value.lastStatus.name), value.lastStatus.name);
+    }
+    else
+    {
+        memset(value.lastStatus.name, 0, sizeof(value.lastStatus.name));
+    }
+#else
+    memset(&value.lastError, 0, sizeof(value.lastError));
+    memset(&value.lastStatus, 0, sizeof(value.lastStatus));
+#endif
+    return value;
+}
+
+QAction* RegistersView::setupAction(const QIcon & icon, const QString & text)
+{
+    QAction* action = new QAction(icon, text, this);
+    action->setShortcutContext(Qt::WidgetShortcut);
+    addAction(action);
+    return action;
+}
+
+QAction* RegistersView::setupAction(const QString & text)
+{
+    QAction* action = new QAction(text, this);
+    action->setShortcutContext(Qt::WidgetShortcut);
+    addAction(action);
+    return action;
+}
+
+RegistersView::RegistersView(QWidget* parent) : QScrollArea(parent), mVScrollOffset(0)
+{
+    setAccessibleName(tr("Registers"));
+    mShowFpu = false;
+    mSelected = UNKNOWN;
+    mFpuMode = 0;
+    mXMMModeAuto = true;
+    mAlwaysShowAVX512Registers = false;
+    mXMMMode = 0;
+    mAVX512RegistersShown = isAVX512Supported();
+    mXMMModeYMMOnly = !isAVX512Supported();
+    isActive = false;
 
     // general purposes register (we allow the user to modify the value)
     mGPR.insert(CAX);
@@ -587,9 +1023,7 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(CAX);
     mUNDODISPLAY.insert(CAX);
     mINCREMENTDECREMET.insert(CAX);
-    mSETONEZEROTOGGLE.insert(CAX);
 
-    mSETONEZEROTOGGLE.insert(CBX);
     mINCREMENTDECREMET.insert(CBX);
     mGPR.insert(CBX);
     mUINTDISPLAY.insert(CBX);
@@ -598,7 +1032,6 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mUNDODISPLAY.insert(CBX);
     mCANSTOREADDRESS.insert(CBX);
 
-    mSETONEZEROTOGGLE.insert(CCX);
     mINCREMENTDECREMET.insert(CCX);
     mGPR.insert(CCX);
     mUINTDISPLAY.insert(CCX);
@@ -607,7 +1040,6 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mUNDODISPLAY.insert(CCX);
     mCANSTOREADDRESS.insert(CCX);
 
-    mSETONEZEROTOGGLE.insert(CDX);
     mINCREMENTDECREMET.insert(CDX);
     mGPR.insert(CDX);
     mUINTDISPLAY.insert(CDX);
@@ -616,7 +1048,6 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mUNDODISPLAY.insert(CDX);
     mCANSTOREADDRESS.insert(CDX);
 
-    mSETONEZEROTOGGLE.insert(CBP);
     mINCREMENTDECREMET.insert(CBP);
     mCANSTOREADDRESS.insert(CBP);
     mGPR.insert(CBP);
@@ -625,7 +1056,6 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(CBP);
     mUNDODISPLAY.insert(CBP);
 
-    mSETONEZEROTOGGLE.insert(CSP);
     mINCREMENTDECREMET.insert(CSP);
     mCANSTOREADDRESS.insert(CSP);
     mGPR.insert(CSP);
@@ -634,7 +1064,6 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(CSP);
     mUNDODISPLAY.insert(CSP);
 
-    mSETONEZEROTOGGLE.insert(CSI);
     mINCREMENTDECREMET.insert(CSI);
     mCANSTOREADDRESS.insert(CSI);
     mGPR.insert(CSI);
@@ -643,7 +1072,6 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(CSI);
     mUNDODISPLAY.insert(CSI);
 
-    mSETONEZEROTOGGLE.insert(CDI);
     mINCREMENTDECREMET.insert(CDI);
     mCANSTOREADDRESS.insert(CDI);
     mGPR.insert(CDI);
@@ -651,81 +1079,19 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mLABELDISPLAY.insert(CDI);
     mMODIFYDISPLAY.insert(CDI);
     mUNDODISPLAY.insert(CDI);
-#ifdef _WIN64
-    mSETONEZEROTOGGLE.insert(R8);
-    mINCREMENTDECREMET.insert(R8);
-    mCANSTOREADDRESS.insert(R8);
-    mGPR.insert(R8);
-    mLABELDISPLAY.insert(R8);
-    mUINTDISPLAY.insert(R8);
-    mMODIFYDISPLAY.insert(R8);
-    mUNDODISPLAY.insert(R8);
+#if defined(_WIN64) || defined(__x86_64__)
+    for(REGISTER_NAME i = R8; i <= R15; i = (REGISTER_NAME)(i + 1))
+    {
+        mINCREMENTDECREMET.insert(i);
+        mCANSTOREADDRESS.insert(i);
+        mGPR.insert(i);
+        mLABELDISPLAY.insert(i);
+        mUINTDISPLAY.insert(i);
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+    }
+#endif //defined(_WIN64) || defined(__x86_64__)
 
-    mSETONEZEROTOGGLE.insert(R9);
-    mINCREMENTDECREMET.insert(R9);
-    mCANSTOREADDRESS.insert(R9);
-    mGPR.insert(R9);
-    mLABELDISPLAY.insert(R9);
-    mUINTDISPLAY.insert(R9);
-    mMODIFYDISPLAY.insert(R9);
-    mUNDODISPLAY.insert(R9);
-
-    mSETONEZEROTOGGLE.insert(R10);
-    mINCREMENTDECREMET.insert(R10);
-    mCANSTOREADDRESS.insert(R10);
-    mGPR.insert(R10);
-    mMODIFYDISPLAY.insert(R10);
-    mUNDODISPLAY.insert(R10);
-    mUINTDISPLAY.insert(R10);
-    mLABELDISPLAY.insert(R10);
-
-    mSETONEZEROTOGGLE.insert(R11);
-    mINCREMENTDECREMET.insert(R11);
-    mCANSTOREADDRESS.insert(R11);
-    mGPR.insert(R11);
-    mMODIFYDISPLAY.insert(R11);
-    mUNDODISPLAY.insert(R11);
-    mUINTDISPLAY.insert(R11);
-    mLABELDISPLAY.insert(R11);
-
-    mSETONEZEROTOGGLE.insert(R12);
-    mINCREMENTDECREMET.insert(R12);
-    mCANSTOREADDRESS.insert(R12);
-    mGPR.insert(R12);
-    mMODIFYDISPLAY.insert(R12);
-    mUNDODISPLAY.insert(R12);
-    mUINTDISPLAY.insert(R12);
-    mLABELDISPLAY.insert(R12);
-
-    mSETONEZEROTOGGLE.insert(R13);
-    mINCREMENTDECREMET.insert(R13);
-    mCANSTOREADDRESS.insert(R13);
-    mGPR.insert(R13);
-    mMODIFYDISPLAY.insert(R13);
-    mUNDODISPLAY.insert(R13);
-    mUINTDISPLAY.insert(R13);
-    mLABELDISPLAY.insert(R13);
-
-    mSETONEZEROTOGGLE.insert(R14);
-    mINCREMENTDECREMET.insert(R14);
-    mCANSTOREADDRESS.insert(R14);
-    mGPR.insert(R14);
-    mMODIFYDISPLAY.insert(R14);
-    mUNDODISPLAY.insert(R14);
-    mUINTDISPLAY.insert(R14);
-    mLABELDISPLAY.insert(R14);
-
-    mSETONEZEROTOGGLE.insert(R15);
-    mINCREMENTDECREMET.insert(R15);
-    mCANSTOREADDRESS.insert(R15);
-    mGPR.insert(R15);
-    mMODIFYDISPLAY.insert(R15);
-    mUNDODISPLAY.insert(R15);
-    mUINTDISPLAY.insert(R15);
-    mLABELDISPLAY.insert(R15);
-#endif //_WIN64
-
-    mSETONEZEROTOGGLE.insert(EFLAGS);
     mGPR.insert(EFLAGS);
     mMODIFYDISPLAY.insert(EFLAGS);
     mUNDODISPLAY.insert(EFLAGS);
@@ -734,121 +1100,77 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     // flags (we allow the user to toggle them)
     mFlags.insert(CF);
     mBOOLDISPLAY.insert(CF);
-    mSETONEZEROTOGGLE.insert(CF);
 
-    mSETONEZEROTOGGLE.insert(PF);
     mFlags.insert(PF);
     mBOOLDISPLAY.insert(PF);
 
-    mSETONEZEROTOGGLE.insert(AF);
     mFlags.insert(AF);
     mBOOLDISPLAY.insert(AF);
 
-    mSETONEZEROTOGGLE.insert(ZF);
     mFlags.insert(ZF);
     mBOOLDISPLAY.insert(ZF);
 
-    mSETONEZEROTOGGLE.insert(SF);
     mFlags.insert(SF);
     mBOOLDISPLAY.insert(SF);
 
-    mSETONEZEROTOGGLE.insert(TF);
     mFlags.insert(TF);
     mBOOLDISPLAY.insert(TF);
 
     mFlags.insert(IF);
     mBOOLDISPLAY.insert(IF);
 
-    mSETONEZEROTOGGLE.insert(DF);
     mFlags.insert(DF);
     mBOOLDISPLAY.insert(DF);
 
-    mSETONEZEROTOGGLE.insert(OF);
     mFlags.insert(OF);
     mBOOLDISPLAY.insert(OF);
 
     // FPU: XMM, x87 and MMX registers
-    mSETONEZEROTOGGLE.insert(MxCsr);
     mDWORDDISPLAY.insert(MxCsr);
     mMODIFYDISPLAY.insert(MxCsr);
     mUNDODISPLAY.insert(MxCsr);
     mFPU.insert(MxCsr);
 
-    mMODIFYDISPLAY.insert(x87r0);
-    mUNDODISPLAY.insert(x87r0);
-    mFPUx87.insert(x87r0);
-    mFPUx87_80BITSDISPLAY.insert(x87r0);
-    mFPU.insert(x87r0);
+    for(REGISTER_NAME i = x87r0; i <= x87r7; i = (REGISTER_NAME)(i + 1))
+    {
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+        mFPUx87.insert(i);
+        mFPUx87_80BITSDISPLAY.insert(i);
+        mFPU.insert(i);
+    }
 
-    mMODIFYDISPLAY.insert(x87r1);
-    mUNDODISPLAY.insert(x87r1);
-    mFPUx87.insert(x87r1);
-    mFPUx87_80BITSDISPLAY.insert(x87r1);
-    mFPU.insert(x87r1);
+    for(REGISTER_NAME i = x87st0; i <= x87st7; i = (REGISTER_NAME)(i + 1))
+    {
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+        mFPUx87.insert(i);
+        mFPUx87_80BITSDISPLAY.insert(i);
+        mFPU.insert(i);
+    }
 
-    mMODIFYDISPLAY.insert(x87r2);
-    mUNDODISPLAY.insert(x87r2);
-    mFPUx87.insert(x87r2);
-    mFPUx87_80BITSDISPLAY.insert(x87r2);
-    mFPU.insert(x87r2);
-
-    mMODIFYDISPLAY.insert(x87r3);
-    mUNDODISPLAY.insert(x87r3);
-    mFPUx87.insert(x87r3);
-    mFPUx87_80BITSDISPLAY.insert(x87r3);
-    mFPU.insert(x87r3);
-
-    mMODIFYDISPLAY.insert(x87r4);
-    mUNDODISPLAY.insert(x87r4);
-    mFPUx87.insert(x87r4);
-    mFPUx87_80BITSDISPLAY.insert(x87r4);
-    mFPU.insert(x87r4);
-
-    mMODIFYDISPLAY.insert(x87r5);
-    mUNDODISPLAY.insert(x87r5);
-    mFPUx87.insert(x87r5);
-    mFPU.insert(x87r5);
-    mFPUx87_80BITSDISPLAY.insert(x87r5);
-
-    mMODIFYDISPLAY.insert(x87r6);
-    mUNDODISPLAY.insert(x87r6);
-    mFPUx87.insert(x87r6);
-    mFPU.insert(x87r6);
-    mFPUx87_80BITSDISPLAY.insert(x87r6);
-
-    mMODIFYDISPLAY.insert(x87r7);
-    mUNDODISPLAY.insert(x87r7);
-    mFPUx87.insert(x87r7);
-    mFPU.insert(x87r7);
-    mFPUx87_80BITSDISPLAY.insert(x87r7);
-
-    mSETONEZEROTOGGLE.insert(x87TagWord);
     mFPUx87.insert(x87TagWord);
     mMODIFYDISPLAY.insert(x87TagWord);
     mUNDODISPLAY.insert(x87TagWord);
     mUSHORTDISPLAY.insert(x87TagWord);
     mFPU.insert(x87TagWord);
 
-    mSETONEZEROTOGGLE.insert(x87StatusWord);
     mUSHORTDISPLAY.insert(x87StatusWord);
     mMODIFYDISPLAY.insert(x87StatusWord);
     mUNDODISPLAY.insert(x87StatusWord);
     mFPUx87.insert(x87StatusWord);
     mFPU.insert(x87StatusWord);
 
-    mSETONEZEROTOGGLE.insert(x87ControlWord);
     mFPUx87.insert(x87ControlWord);
     mMODIFYDISPLAY.insert(x87ControlWord);
     mUNDODISPLAY.insert(x87ControlWord);
     mUSHORTDISPLAY.insert(x87ControlWord);
     mFPU.insert(x87ControlWord);
 
-    mSETONEZEROTOGGLE.insert(x87SW_B);
     mFPUx87.insert(x87SW_B);
     mBOOLDISPLAY.insert(x87SW_B);
     mFPU.insert(x87SW_B);
 
-    mSETONEZEROTOGGLE.insert(x87SW_C3);
     mFPUx87.insert(x87SW_C3);
     mBOOLDISPLAY.insert(x87SW_C3);
     mFPU.insert(x87SW_C3);
@@ -861,60 +1183,48 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
 
     mFPUx87.insert(x87SW_C2);
     mBOOLDISPLAY.insert(x87SW_C2);
-    mSETONEZEROTOGGLE.insert(x87SW_C2);
     mFPU.insert(x87SW_C2);
 
-    mSETONEZEROTOGGLE.insert(x87SW_C1);
     mFPUx87.insert(x87SW_C1);
     mBOOLDISPLAY.insert(x87SW_C1);
     mFPU.insert(x87SW_C1);
 
-    mSETONEZEROTOGGLE.insert(x87SW_C0);
     mFPUx87.insert(x87SW_C0);
     mBOOLDISPLAY.insert(x87SW_C0);
     mFPU.insert(x87SW_C0);
 
-    mSETONEZEROTOGGLE.insert(x87SW_ES);
     mFPUx87.insert(x87SW_ES);
     mBOOLDISPLAY.insert(x87SW_ES);
     mFPU.insert(x87SW_ES);
 
-    mSETONEZEROTOGGLE.insert(x87SW_SF);
     mFPUx87.insert(x87SW_SF);
     mBOOLDISPLAY.insert(x87SW_SF);
     mFPU.insert(x87SW_SF);
 
-    mSETONEZEROTOGGLE.insert(x87SW_P);
     mFPUx87.insert(x87SW_P);
     mBOOLDISPLAY.insert(x87SW_P);
     mFPU.insert(x87SW_P);
 
-    mSETONEZEROTOGGLE.insert(x87SW_U);
     mFPUx87.insert(x87SW_U);
     mBOOLDISPLAY.insert(x87SW_U);
     mFPU.insert(x87SW_U);
 
-    mSETONEZEROTOGGLE.insert(x87SW_O);
     mFPUx87.insert(x87SW_O);
     mBOOLDISPLAY.insert(x87SW_O);
     mFPU.insert(x87SW_O);
 
-    mSETONEZEROTOGGLE.insert(x87SW_Z);
     mFPUx87.insert(x87SW_Z);
     mBOOLDISPLAY.insert(x87SW_Z);
     mFPU.insert(x87SW_Z);
 
-    mSETONEZEROTOGGLE.insert(x87SW_D);
     mFPUx87.insert(x87SW_D);
     mBOOLDISPLAY.insert(x87SW_D);
     mFPU.insert(x87SW_D);
 
-    mSETONEZEROTOGGLE.insert(x87SW_I);
     mFPUx87.insert(x87SW_I);
     mBOOLDISPLAY.insert(x87SW_I);
     mFPU.insert(x87SW_I);
 
-    mSETONEZEROTOGGLE.insert(x87CW_IC);
     mFPUx87.insert(x87CW_IC);
     mBOOLDISPLAY.insert(x87CW_IC);
     mFPU.insert(x87CW_IC);
@@ -925,61 +1235,15 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(x87CW_RC);
     mUNDODISPLAY.insert(x87CW_RC);
 
-    mFPUx87.insert(x87TW_0);
-    mFIELDVALUE.insert(x87TW_0);
-    mTAGWORD.insert(x87TW_0);
-    mFPU.insert(x87TW_0);
-    mMODIFYDISPLAY.insert(x87TW_0);
-    mUNDODISPLAY.insert(x87TW_0);
-
-    mFPUx87.insert(x87TW_1);
-    mFIELDVALUE.insert(x87TW_1);
-    mTAGWORD.insert(x87TW_1);
-    mFPU.insert(x87TW_1);
-    mMODIFYDISPLAY.insert(x87TW_1);
-    mUNDODISPLAY.insert(x87TW_1);
-
-    mFPUx87.insert(x87TW_2);
-    mFIELDVALUE.insert(x87TW_2);
-    mTAGWORD.insert(x87TW_2);
-    mFPU.insert(x87TW_2);
-    mMODIFYDISPLAY.insert(x87TW_2);
-    mUNDODISPLAY.insert(x87TW_2);
-
-    mFPUx87.insert(x87TW_3);
-    mFIELDVALUE.insert(x87TW_3);
-    mTAGWORD.insert(x87TW_3);
-    mFPU.insert(x87TW_3);
-    mMODIFYDISPLAY.insert(x87TW_3);
-    mUNDODISPLAY.insert(x87TW_3);
-
-    mFPUx87.insert(x87TW_4);
-    mFIELDVALUE.insert(x87TW_4);
-    mTAGWORD.insert(x87TW_4);
-    mFPU.insert(x87TW_4);
-    mMODIFYDISPLAY.insert(x87TW_4);
-    mUNDODISPLAY.insert(x87TW_4);
-
-    mFPUx87.insert(x87TW_5);
-    mFIELDVALUE.insert(x87TW_5);
-    mTAGWORD.insert(x87TW_5);
-    mFPU.insert(x87TW_5);
-    mMODIFYDISPLAY.insert(x87TW_5);
-    mUNDODISPLAY.insert(x87TW_5);
-
-    mFPUx87.insert(x87TW_6);
-    mFIELDVALUE.insert(x87TW_6);
-    mTAGWORD.insert(x87TW_6);
-    mFPU.insert(x87TW_6);
-    mMODIFYDISPLAY.insert(x87TW_6);
-    mUNDODISPLAY.insert(x87TW_6);
-
-    mFPUx87.insert(x87TW_7);
-    mFIELDVALUE.insert(x87TW_7);
-    mTAGWORD.insert(x87TW_7);
-    mFPU.insert(x87TW_7);
-    mMODIFYDISPLAY.insert(x87TW_7);
-    mUNDODISPLAY.insert(x87TW_7);
+    for(REGISTER_NAME i = x87TW_0; i <= x87TW_7; i = (REGISTER_NAME)(i + 1))
+    {
+        mFPUx87.insert(i);
+        mFIELDVALUE.insert(i);
+        mTAGWORD.insert(i);
+        mFPU.insert(i);
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+    }
 
     mFPUx87.insert(x87CW_PC);
     mFIELDVALUE.insert(x87CW_PC);
@@ -987,89 +1251,69 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(x87CW_PC);
     mUNDODISPLAY.insert(x87CW_PC);
 
-    mSETONEZEROTOGGLE.insert(x87CW_PM);
     mFPUx87.insert(x87CW_PM);
     mBOOLDISPLAY.insert(x87CW_PM);
     mFPU.insert(x87CW_PM);
 
-    mSETONEZEROTOGGLE.insert(x87CW_UM);
     mFPUx87.insert(x87CW_UM);
     mBOOLDISPLAY.insert(x87CW_UM);
     mFPU.insert(x87CW_UM);
 
-    mSETONEZEROTOGGLE.insert(x87CW_OM);
     mFPUx87.insert(x87CW_OM);
     mBOOLDISPLAY.insert(x87CW_OM);
     mFPU.insert(x87CW_OM);
 
-    mSETONEZEROTOGGLE.insert(x87CW_ZM);
     mFPUx87.insert(x87CW_ZM);
     mBOOLDISPLAY.insert(x87CW_ZM);
     mFPU.insert(x87CW_ZM);
 
-    mSETONEZEROTOGGLE.insert(x87CW_DM);
     mFPUx87.insert(x87CW_DM);
     mBOOLDISPLAY.insert(x87CW_DM);
     mFPU.insert(x87CW_DM);
 
-    mSETONEZEROTOGGLE.insert(x87CW_IM);
     mFPUx87.insert(x87CW_IM);
     mBOOLDISPLAY.insert(x87CW_IM);
     mFPU.insert(x87CW_IM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_FZ);
     mBOOLDISPLAY.insert(MxCsr_FZ);
     mFPU.insert(MxCsr_FZ);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_PM);
     mBOOLDISPLAY.insert(MxCsr_PM);
     mFPU.insert(MxCsr_PM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_UM);
     mBOOLDISPLAY.insert(MxCsr_UM);
     mFPU.insert(MxCsr_UM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_OM);
     mBOOLDISPLAY.insert(MxCsr_OM);
     mFPU.insert(MxCsr_OM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_ZM);
     mBOOLDISPLAY.insert(MxCsr_ZM);
     mFPU.insert(MxCsr_ZM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_IM);
     mBOOLDISPLAY.insert(MxCsr_IM);
     mFPU.insert(MxCsr_IM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_DM);
     mBOOLDISPLAY.insert(MxCsr_DM);
     mFPU.insert(MxCsr_DM);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_DAZ);
     mBOOLDISPLAY.insert(MxCsr_DAZ);
     mFPU.insert(MxCsr_DAZ);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_PE);
     mBOOLDISPLAY.insert(MxCsr_PE);
     mFPU.insert(MxCsr_PE);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_UE);
     mBOOLDISPLAY.insert(MxCsr_UE);
     mFPU.insert(MxCsr_UE);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_OE);
     mBOOLDISPLAY.insert(MxCsr_OE);
     mFPU.insert(MxCsr_OE);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_ZE);
     mBOOLDISPLAY.insert(MxCsr_ZE);
     mFPU.insert(MxCsr_ZE);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_DE);
     mBOOLDISPLAY.insert(MxCsr_DE);
     mFPU.insert(MxCsr_DE);
 
-    mSETONEZEROTOGGLE.insert(MxCsr_IE);
     mBOOLDISPLAY.insert(MxCsr_IE);
     mFPU.insert(MxCsr_IE);
 
@@ -1078,176 +1322,35 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     mMODIFYDISPLAY.insert(MxCsr_RC);
     mUNDODISPLAY.insert(MxCsr_RC);
 
-    mMODIFYDISPLAY.insert(MM0);
-    mUNDODISPLAY.insert(MM0);
-    mFPUMMX.insert(MM0);
-    mFPU.insert(MM0);
-    mMODIFYDISPLAY.insert(MM1);
-    mUNDODISPLAY.insert(MM1);
-    mFPUMMX.insert(MM1);
-    mFPU.insert(MM1);
-    mFPUMMX.insert(MM2);
-    mMODIFYDISPLAY.insert(MM2);
-    mUNDODISPLAY.insert(MM2);
-    mFPU.insert(MM2);
-    mFPUMMX.insert(MM3);
-    mMODIFYDISPLAY.insert(MM3);
-    mUNDODISPLAY.insert(MM3);
-    mFPU.insert(MM3);
-    mFPUMMX.insert(MM4);
-    mMODIFYDISPLAY.insert(MM4);
-    mUNDODISPLAY.insert(MM4);
-    mFPU.insert(MM4);
-    mFPUMMX.insert(MM5);
-    mMODIFYDISPLAY.insert(MM5);
-    mUNDODISPLAY.insert(MM5);
-    mFPU.insert(MM5);
-    mFPUMMX.insert(MM6);
-    mMODIFYDISPLAY.insert(MM6);
-    mUNDODISPLAY.insert(MM6);
-    mFPU.insert(MM6);
-    mFPUMMX.insert(MM7);
-    mMODIFYDISPLAY.insert(MM7);
-    mUNDODISPLAY.insert(MM7);
-    mFPU.insert(MM7);
+    for(REGISTER_NAME i = MM0; i <= MM7; i = (REGISTER_NAME)(i + 1))
+    {
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+        mFPUMMX.insert(i);
+        mFPU.insert(i);
+    }
 
-    mFPUXMM.insert(XMM0);
-    mMODIFYDISPLAY.insert(XMM0);
-    mUNDODISPLAY.insert(XMM0);
-    mFPU.insert(XMM0);
-    mFPUXMM.insert(XMM1);
-    mMODIFYDISPLAY.insert(XMM1);
-    mUNDODISPLAY.insert(XMM1);
-    mFPU.insert(XMM1);
-    mFPUXMM.insert(XMM2);
-    mMODIFYDISPLAY.insert(XMM2);
-    mUNDODISPLAY.insert(XMM2);
-    mFPU.insert(XMM2);
-    mFPUXMM.insert(XMM3);
-    mMODIFYDISPLAY.insert(XMM3);
-    mUNDODISPLAY.insert(XMM3);
-    mFPU.insert(XMM3);
-    mFPUXMM.insert(XMM4);
-    mMODIFYDISPLAY.insert(XMM4);
-    mUNDODISPLAY.insert(XMM4);
-    mFPU.insert(XMM4);
-    mFPUXMM.insert(XMM5);
-    mMODIFYDISPLAY.insert(XMM5);
-    mUNDODISPLAY.insert(XMM5);
-    mFPU.insert(XMM5);
-    mFPUXMM.insert(XMM6);
-    mMODIFYDISPLAY.insert(XMM6);
-    mUNDODISPLAY.insert(XMM6);
-    mFPU.insert(XMM6);
-    mFPUXMM.insert(XMM7);
-    mMODIFYDISPLAY.insert(XMM7);
-    mUNDODISPLAY.insert(XMM7);
-    mFPU.insert(XMM7);
-#ifdef _WIN64
-    mFPUXMM.insert(XMM8);
-    mMODIFYDISPLAY.insert(XMM8);
-    mUNDODISPLAY.insert(XMM8);
-    mFPU.insert(XMM8);
-    mFPUXMM.insert(XMM9);
-    mMODIFYDISPLAY.insert(XMM9);
-    mUNDODISPLAY.insert(XMM9);
-    mFPU.insert(XMM9);
-    mFPUXMM.insert(XMM10);
-    mMODIFYDISPLAY.insert(XMM10);
-    mUNDODISPLAY.insert(XMM10);
-    mFPU.insert(XMM10);
-    mFPUXMM.insert(XMM11);
-    mMODIFYDISPLAY.insert(XMM11);
-    mUNDODISPLAY.insert(XMM11);
-    mFPU.insert(XMM11);
-    mFPUXMM.insert(XMM12);
-    mMODIFYDISPLAY.insert(XMM12);
-    mUNDODISPLAY.insert(XMM12);
-    mFPU.insert(XMM12);
-    mFPUXMM.insert(XMM13);
-    mMODIFYDISPLAY.insert(XMM13);
-    mUNDODISPLAY.insert(XMM13);
-    mFPU.insert(XMM13);
-    mFPUXMM.insert(XMM14);
-    mMODIFYDISPLAY.insert(XMM14);
-    mUNDODISPLAY.insert(XMM14);
-    mFPU.insert(XMM14);
-    mFPUXMM.insert(XMM15);
-    mMODIFYDISPLAY.insert(XMM15);
-    mUNDODISPLAY.insert(XMM15);
-    mFPU.insert(XMM15);
-#endif
+    for(REGISTER_NAME i = XMM0; i <= ArchValue(XMM7, XMM31); i = (REGISTER_NAME)(i + 1))
+    {
+        mFPUXMM.insert(i);
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+        mFPU.insert(i);
+    }
 
-    mFPUYMM.insert(YMM0);
-    mMODIFYDISPLAY.insert(YMM0);
-    mUNDODISPLAY.insert(YMM0);
-    mFPU.insert(YMM0);
-    mFPUYMM.insert(YMM1);
-    mMODIFYDISPLAY.insert(YMM1);
-    mUNDODISPLAY.insert(YMM1);
-    mFPU.insert(YMM1);
-    mFPUYMM.insert(YMM2);
-    mMODIFYDISPLAY.insert(YMM2);
-    mUNDODISPLAY.insert(YMM2);
-    mFPU.insert(YMM2);
-    mFPUYMM.insert(YMM3);
-    mMODIFYDISPLAY.insert(YMM3);
-    mUNDODISPLAY.insert(YMM3);
-    mFPU.insert(YMM3);
-    mFPUYMM.insert(YMM4);
-    mMODIFYDISPLAY.insert(YMM4);
-    mUNDODISPLAY.insert(YMM4);
-    mFPU.insert(YMM4);
-    mFPUYMM.insert(YMM5);
-    mMODIFYDISPLAY.insert(YMM5);
-    mUNDODISPLAY.insert(YMM5);
-    mFPU.insert(YMM5);
-    mFPUYMM.insert(YMM6);
-    mMODIFYDISPLAY.insert(YMM6);
-    mUNDODISPLAY.insert(YMM6);
-    mFPU.insert(YMM6);
-    mFPUYMM.insert(YMM7);
-    mMODIFYDISPLAY.insert(YMM7);
-    mUNDODISPLAY.insert(YMM7);
-    mFPU.insert(YMM7);
+    for(REGISTER_NAME i = K0; i <= K7; i = (REGISTER_NAME)(i + 1))
+    {
+        mFPUOpmask.insert(i);
+        mMODIFYDISPLAY.insert(i);
+        mUNDODISPLAY.insert(i);
+        mFPU.insert(i);
+    }
 
-#ifdef _WIN64
-    mFPUYMM.insert(YMM8);
-    mMODIFYDISPLAY.insert(YMM8);
-    mUNDODISPLAY.insert(YMM8);
-    mFPU.insert(YMM8);
-    mFPUYMM.insert(YMM9);
-    mMODIFYDISPLAY.insert(YMM9);
-    mUNDODISPLAY.insert(YMM9);
-    mFPU.insert(YMM9);
-    mFPUYMM.insert(YMM10);
-    mMODIFYDISPLAY.insert(YMM10);
-    mUNDODISPLAY.insert(YMM10);
-    mFPU.insert(YMM10);
-    mFPUYMM.insert(YMM11);
-    mMODIFYDISPLAY.insert(YMM11);
-    mUNDODISPLAY.insert(YMM11);
-    mFPU.insert(YMM11);
-    mFPUYMM.insert(YMM12);
-    mMODIFYDISPLAY.insert(YMM12);
-    mUNDODISPLAY.insert(YMM12);
-    mFPU.insert(YMM12);
-    mFPUYMM.insert(YMM13);
-    mMODIFYDISPLAY.insert(YMM13);
-    mUNDODISPLAY.insert(YMM13);
-    mFPU.insert(YMM13);
-    mFPUYMM.insert(YMM14);
-    mMODIFYDISPLAY.insert(YMM14);
-    mUNDODISPLAY.insert(YMM14);
-    mFPU.insert(YMM14);
-    mFPUYMM.insert(YMM15);
-    mMODIFYDISPLAY.insert(YMM15);
-    mUNDODISPLAY.insert(YMM15);
-    mFPU.insert(YMM15);
-#endif
     //registers that should not be changed
+#ifdef X64DBG
     mNoChange.insert(LastError);
     mNoChange.insert(LastStatus);
+#endif
 
     mNoChange.insert(GS);
     mUSHORTDISPLAY.insert(GS);
@@ -1312,11 +1415,128 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
 
     fontsUpdatedSlot();
     connect(Config(), SIGNAL(fontsUpdated()), this, SLOT(fontsUpdatedSlot()));
+    // self communication for repainting (maybe some other widgets needs this information, too)
+    connect(this, SIGNAL(refresh()), this, SLOT(reload()));
+    connect(Bridge::getBridge(), SIGNAL(close()), this, SLOT(shutdownSlot()));
 
     InitMappings();
 
-    memset(&wRegDumpStruct, 0, sizeof(REGDUMP));
-    memset(&wCipRegDumpStruct, 0, sizeof(REGDUMP));
+    // Context Menu
+    this->setContextMenuPolicy(Qt::CustomContextMenu);
+
+    wCM_CopyToClipboard = setupAction(DIcon("copy"), tr("Copy value"));
+    wCM_CopyFloatingPointValueToClipboard = setupAction(DIcon("copy"), tr("Copy floating point value"));
+    wCM_CopySymbolToClipboard = setupAction(DIcon("pdb"), tr("Copy Symbol Value"));
+    wCM_CopyAll = setupAction(DIcon("copy-alt"), tr("Copy all registers"));
+    wCM_ChangeFPUView = new QAction(DIcon("change-view"), tr("Change view"), this);
+    mSwitchSIMDDispMode = new QMenu(tr("Change SIMD Register Display Mode"), this);
+    mSwitchSIMDDispMode->setIcon(DIcon("simdmode"));
+    mDisplaySTX = new QAction(tr("Display ST(x)"), this);
+    mDisplayx87rX = new QAction(tr("Display x87rX"), this);
+    mDisplayMMX = new QAction(tr("Display MMX"), this);
+
+    // Create the SIMD display mode actions
+    SIMDHex = new QAction(tr("Hexadecimal"), mSwitchSIMDDispMode);
+    SIMDFloat = new QAction(tr("Float"), mSwitchSIMDDispMode);
+    SIMDDouble = new QAction(tr("Double"), mSwitchSIMDDispMode);
+    SIMDSWord = new QAction(tr("Signed Word"), mSwitchSIMDDispMode);
+    SIMDSDWord = new QAction(tr("Signed Dword"), mSwitchSIMDDispMode);
+    SIMDSQWord = new QAction(tr("Signed Qword"), mSwitchSIMDDispMode);
+    SIMDUWord = new QAction(tr("Unsigned Word"), mSwitchSIMDDispMode);
+    SIMDUDWord = new QAction(tr("Unsigned Dword"), mSwitchSIMDDispMode);
+    SIMDUQWord = new QAction(tr("Unsigned Qword"), mSwitchSIMDDispMode);
+    SIMDHWord = new QAction(tr("Hexadecimal Word"), mSwitchSIMDDispMode);
+    SIMDHDWord = new QAction(tr("Hexadecimal Dword"), mSwitchSIMDDispMode);
+    SIMDHQWord = new QAction(tr("Hexadecimal Qword"), mSwitchSIMDDispMode);
+    // Set the user data of these actions to the config value
+    SIMDHex->setData(QVariant(0));
+    SIMDFloat->setData(QVariant(1));
+    SIMDDouble->setData(QVariant(2));
+    SIMDSWord->setData(QVariant(3));
+    SIMDUWord->setData(QVariant(6));
+    SIMDHWord->setData(QVariant(9));
+    SIMDSDWord->setData(QVariant(4));
+    SIMDUDWord->setData(QVariant(7));
+    SIMDHDWord->setData(QVariant(10));
+    SIMDSQWord->setData(QVariant(5));
+    SIMDUQWord->setData(QVariant(8));
+    SIMDHQWord->setData(QVariant(11));
+    mDisplaySTX->setData(QVariant(0));
+    mDisplayx87rX->setData(QVariant(1));
+    mDisplayMMX->setData(QVariant(2));
+    connect(SIMDHex, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDFloat, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDDouble, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDSWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDUWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDHWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDSDWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDUDWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDHDWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDSQWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDUQWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(SIMDHQWord, SIGNAL(triggered()), this, SLOT(onSIMDMode()));
+    connect(mDisplaySTX, SIGNAL(triggered()), this, SLOT(onFpuMode()));
+    connect(mDisplayx87rX, SIGNAL(triggered()), this, SLOT(onFpuMode()));
+    connect(mDisplayMMX, SIGNAL(triggered()), this, SLOT(onFpuMode()));
+    SIMDXMMSizeAuto = new QAction(tr("Always show maximum vector length"), mSwitchSIMDDispMode);
+    SIMDAlwaysShowAVX512 = new QAction(tr("Always show all AVX-512 registers"), mSwitchSIMDDispMode);
+    connect(SIMDXMMSizeAuto, SIGNAL(triggered()), this, SLOT(onXMMSizeAutoClicked()));
+    connect(SIMDAlwaysShowAVX512, SIGNAL(triggered()), this, SLOT(onAlwaysShowAVX512Clicked()));
+    // Make SIMD display mode actions checkable and unchecked
+    SIMDHex->setCheckable(true);
+    SIMDFloat->setCheckable(true);
+    SIMDDouble->setCheckable(true);
+    SIMDSWord->setCheckable(true);
+    SIMDUWord->setCheckable(true);
+    SIMDHWord->setCheckable(true);
+    SIMDSDWord->setCheckable(true);
+    SIMDUDWord->setCheckable(true);
+    SIMDHDWord->setCheckable(true);
+    SIMDSQWord->setCheckable(true);
+    SIMDUQWord->setCheckable(true);
+    SIMDHQWord->setCheckable(true);
+    SIMDXMMSizeAuto->setCheckable(true);
+    SIMDAlwaysShowAVX512->setCheckable(true);
+    SIMDHex->setChecked(true);
+    SIMDFloat->setChecked(false);
+    SIMDDouble->setChecked(false);
+    SIMDSWord->setChecked(false);
+    SIMDUWord->setChecked(false);
+    SIMDHWord->setChecked(false);
+    SIMDSDWord->setChecked(false);
+    SIMDUDWord->setChecked(false);
+    SIMDHDWord->setChecked(false);
+    SIMDSQWord->setChecked(false);
+    SIMDUQWord->setChecked(false);
+    SIMDHQWord->setChecked(false);
+    SIMDXMMSizeAuto->setChecked(!mXMMModeAuto);
+    SIMDAlwaysShowAVX512->setChecked(mAVX512RegistersShown);
+    mSwitchSIMDDispMode->addAction(SIMDHex);
+    mSwitchSIMDDispMode->addAction(SIMDFloat);
+    mSwitchSIMDDispMode->addAction(SIMDDouble);
+    mSwitchSIMDDispMode->addAction(SIMDSWord);
+    mSwitchSIMDDispMode->addAction(SIMDSDWord);
+    mSwitchSIMDDispMode->addAction(SIMDSQWord);
+    mSwitchSIMDDispMode->addAction(SIMDUWord);
+    mSwitchSIMDDispMode->addAction(SIMDUDWord);
+    mSwitchSIMDDispMode->addAction(SIMDUQWord);
+    mSwitchSIMDDispMode->addAction(SIMDHWord);
+    mSwitchSIMDDispMode->addAction(SIMDHDWord);
+    mSwitchSIMDDispMode->addAction(SIMDHQWord);
+    mSwitchSIMDDispMode->addSeparator();
+    mSwitchSIMDDispMode->addAction(SIMDXMMSizeAuto);
+    mSwitchSIMDDispMode->addAction(SIMDAlwaysShowAVX512);
+
+    connect(wCM_CopyToClipboard, SIGNAL(triggered()), this, SLOT(onCopyToClipboardAction()));
+    connect(wCM_CopyFloatingPointValueToClipboard, SIGNAL(triggered()), this, SLOT(onCopyFloatingPointToClipboardAction()));
+    connect(wCM_CopySymbolToClipboard, SIGNAL(triggered()), this, SLOT(onCopySymbolToClipboardAction()));
+    connect(wCM_CopyAll, SIGNAL(triggered()), this, SLOT(onCopyAllAction()));
+    connect(wCM_ChangeFPUView, SIGNAL(triggered()), this, SLOT(onChangeFPUViewAction()));
+    connect(Config(), SIGNAL(shortcutsUpdated()), this, SLOT(refreshShortcutsSlot()));
+
+    memset(&mRegDumpStruct, 0, sizeof(mRegDumpStruct));
+    memset(&mCipRegDumpStruct, 0, sizeof(mCipRegDumpStruct));
     mCip = 0;
     mRegisterUpdates.clear();
 
@@ -1324,61 +1544,20 @@ RegistersView::RegistersView(CPUWidget* parent) : QScrollArea(parent), mVScrollO
     yTopSpacing = 4; //set top spacing (in pixels)
 
     this->setMouseTracking(true);
-
-    // Context Menu
-    this->setContextMenuPolicy(Qt::CustomContextMenu);
-    // foreign messages
-    connect(Bridge::getBridge(), SIGNAL(updateRegisters()), this, SLOT(updateRegistersSlot()));
-    connect(this, SIGNAL(customContextMenuRequested(QPoint)), this, SLOT(displayCustomContextMenuSlot(QPoint)));
-    connect(Bridge::getBridge(), SIGNAL(dbgStateChanged(DBGSTATE)), this, SLOT(debugStateChangedSlot(DBGSTATE)));
-    connect(parent->getDisasmWidget(), SIGNAL(selectionChanged(dsint)), this, SLOT(disasmSelectionChangedSlot(dsint)));
-    // self communication for repainting (maybe some other widgets needs this information, too)
-    connect(this, SIGNAL(refresh()), this, SLOT(reload()));
-    // context menu actions
-    connect(wCM_Increment, SIGNAL(triggered()), this, SLOT(onIncrementAction()));
-    connect(wCM_ChangeFPUView, SIGNAL(triggered()), this, SLOT(onChangeFPUViewAction()));
-    connect(wCM_Decrement, SIGNAL(triggered()), this, SLOT(onDecrementAction()));
-    connect(wCM_Incrementx87Stack, SIGNAL(triggered()), this, SLOT(onIncrementx87StackAction()));
-    connect(wCM_Decrementx87Stack, SIGNAL(triggered()), this, SLOT(onDecrementx87StackAction()));
-    connect(wCM_Zero, SIGNAL(triggered()), this, SLOT(onZeroAction()));
-    connect(wCM_SetToOne, SIGNAL(triggered()), this, SLOT(onSetToOneAction()));
-    connect(wCM_Modify, SIGNAL(triggered()), this, SLOT(onModifyAction()));
-    connect(wCM_ToggleValue, SIGNAL(triggered()), this, SLOT(onToggleValueAction()));
-    connect(wCM_Undo, SIGNAL(triggered()), this, SLOT(onUndoAction()));
-    connect(wCM_CopyToClipboard, SIGNAL(triggered()), this, SLOT(onCopyToClipboardAction()));
-    connect(wCM_CopySymbolToClipboard, SIGNAL(triggered()), this, SLOT(onCopySymbolToClipboardAction()));
-    connect(wCM_CopyAll, SIGNAL(triggered()), this, SLOT(onCopyAllAction()));
-    connect(wCM_FollowInDisassembly, SIGNAL(triggered()), this, SLOT(onFollowInDisassembly()));
-    connect(wCM_FollowInDump, SIGNAL(triggered()), this, SLOT(onFollowInDump()));
-    connect(wCM_FollowInStack, SIGNAL(triggered()), this, SLOT(onFollowInStack()));
-    connect(wCM_FollowInMemoryMap, SIGNAL(triggered()), this, SLOT(onFollowInMemoryMap()));
-    connect(wCM_IncrementPtrSize, SIGNAL(triggered()), this, SLOT(onIncrementPtrSize()));
-    connect(wCM_DecrementPtrSize, SIGNAL(triggered()), this, SLOT(onDecrementPtrSize()));
-    connect(wCM_Push, SIGNAL(triggered()), this, SLOT(onPushAction()));
-    connect(wCM_Pop, SIGNAL(triggered()), this, SLOT(onPopAction()));
-    connect(wCM_Highlight, SIGNAL(triggered()), this, SLOT(onHighlightSlot()));
-
-    refreshShortcutsSlot();
-    connect(Config(), SIGNAL(shortcutsUpdated()), this, SLOT(refreshShortcutsSlot()));
+    setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    mCanvas = new RegistersCanvas(this);
+    setWidget(mCanvas);
+    setWidgetResizable(false);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    setMinimumSize(0, 0);
+    updateCanvasSize();
 }
 
 void RegistersView::refreshShortcutsSlot()
 {
-    wCM_Increment->setShortcut(ConfigShortcut("ActionIncreaseRegister"));
-    wCM_Decrement->setShortcut(ConfigShortcut("ActionDecreaseRegister"));
-    wCM_Zero->setShortcut(ConfigShortcut("ActionZeroRegister"));
-    wCM_SetToOne->setShortcut(ConfigShortcut("ActionSetOneRegister"));
-    wCM_ToggleValue->setShortcut(ConfigShortcut("ActionToggleRegisterValue"));
     wCM_CopyToClipboard->setShortcut(ConfigShortcut("ActionCopy"));
     wCM_CopySymbolToClipboard->setShortcut(ConfigShortcut("ActionCopySymbol"));
     wCM_CopyAll->setShortcut(ConfigShortcut("ActionCopyAllRegisters"));
-    wCM_Highlight->setShortcut(ConfigShortcut("ActionHighlightingMode"));
-    wCM_IncrementPtrSize->setShortcut(ConfigShortcut("ActionIncreaseRegisterPtrSize"));
-    wCM_DecrementPtrSize->setShortcut(ConfigShortcut("ActionDecreaseRegisterPtrSize"));
-    wCM_Incrementx87Stack->setShortcut(ConfigShortcut("ActionIncrementx87Stack"));
-    wCM_Decrementx87Stack->setShortcut(ConfigShortcut("ActionDecrementx87Stack"));
-    wCM_Push->setShortcut(ConfigShortcut("ActionPush"));
-    wCM_Pop->setShortcut(ConfigShortcut("ActionPop"));
 }
 
 /**
@@ -1388,74 +1567,55 @@ RegistersView::~RegistersView()
 {
 }
 
-void RegistersView::onClose()
+static bool detectAVX512()
 {
-    duint cfg = 0;
-    switch(wSIMDRegDispMode)
-    {
-    case SIMD_REG_DISP_HEX:
-        cfg = 0;
-        break;
-    case SIMD_REG_DISP_FLOAT:
-        cfg = 1;
-        break;
-    case SIMD_REG_DISP_DOUBLE:
-        cfg = 2;
-        break;
-    case SIMD_REG_DISP_WORD_SIGNED:
-        cfg = 3;
-        break;
-    case SIMD_REG_DISP_DWORD_SIGNED:
-        cfg = 4;
-        break;
-    case SIMD_REG_DISP_QWORD_SIGNED:
-        cfg = 5;
-        break;
-    case SIMD_REG_DISP_WORD_UNSIGNED:
-        cfg = 6;
-        break;
-    case SIMD_REG_DISP_DWORD_UNSIGNED:
-        cfg = 7;
-        break;
-    case SIMD_REG_DISP_QWORD_UNSIGNED:
-        cfg = 8;
-        break;
-    case SIMD_REG_DISP_WORD_HEX:
-        cfg = 9;
-        break;
-    case SIMD_REG_DISP_DWORD_HEX:
-        cfg = 10;
-        break;
-    case SIMD_REG_DISP_QWORD_HEX:
-        cfg = 11;
-        break;
-    }
-    Config()->setUint("Gui", "SIMDRegistersDisplayMode", cfg);
+#ifdef _WIN32
+    int EABCDX[4];
+    __cpuid(EABCDX, 7);
+    return (EABCDX[1] & (1 << 16)) != 0;
+#elif defined(__x86_64__) || defined(__i386__)
+    unsigned int eax, ebx, ecx, edx;
+    if(__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+        return (ebx & (1 << 16)) != 0;
+    return false;
+#else
+    return false;
+#endif
+}
+
+bool RegistersView::isAVX512Supported()
+{
+    static bool avx512 = detectAVX512();
+    return avx512;
 }
 
 void RegistersView::fontsUpdatedSlot()
 {
     auto font = ConfigFont("Registers");
     setFont(font);
-    if(mChangeViewButton)
-        mChangeViewButton->setFont(font);
     //update metrics information
-    int wRowsHeight = QFontMetrics(this->font()).height();
-    wRowsHeight = (wRowsHeight * 105) / 100;
-    wRowsHeight = (wRowsHeight % 2) == 0 ? wRowsHeight : wRowsHeight + 1;
-    mRowHeight = wRowsHeight;
+    int rowHeight = QFontMetrics(this->font()).height();
+    rowHeight = (rowHeight * 105) / 100;
+    rowHeight = (rowHeight % 2) == 0 ? rowHeight : rowHeight + 1;
+    mRowHeight = rowHeight;
     mCharWidth = QFontMetrics(this->font()).averageCharWidth();
-    //adjust the height of the area.
-    setFixedHeight(getEstimateHeight());
+
     //reload layout because the layout is dependent on the font.
     InitMappings();
+    updateCanvasSize();
     reload();
+}
+
+void RegistersView::shutdownSlot()
+{
+    isActive = false;
 }
 
 void RegistersView::ShowFPU(bool set_showfpu)
 {
     mShowFpu = set_showfpu;
     InitMappings();
+    updateCanvasSize();
     reload();
 }
 
@@ -1473,21 +1633,32 @@ bool RegistersView::identifyRegister(const int line, const int offset, REGISTER_
     if(clickedReg)
         *clickedReg = UNKNOWN;
     bool found_flag = false;
-    QMap<REGISTER_NAME, Register_Position>::const_iterator it = mRegisterPlaces.begin();
+    QMap<REGISTER_NAME, Register_Position>::const_iterator it = mRegisterPlaces.cbegin();
     // iterate all registers that being displayed
-    while(it != mRegisterPlaces.end())
+    while(it != mRegisterPlaces.cend())
     {
         if((it.value().line == (line - mVScrollOffset))    /* same line ? */
-                && ((1 + it.value().start) <= offset)   /* between start ... ? */
-                && (offset <= (1 + it.value().start + it.value().labelwidth + it.value().valuesize)) /* ... and end ? */
           )
         {
+            // These registers occupy a whole line
+            if(it.key() >= CAX && it.key() <= EFLAGS
+                    || it.key() >= MM0 && it.key() <= MM7
+                    || it.key() >= DR0 && it.key() <= DR7
+                    || it.key() >= K0 && it.key() <= K7
+                    || it.key() >= XMM0 && it.key() <= ArchValue(XMM7, XMM31))
+            {
+                found_flag = true;
+            }
+            else if(((1 + it.value().start) <= offset)   /* between start ... ? */
+                    && (offset <= (1 + it.value().start + it.value().labelwidth + it.value().valuesize)) /* ... and end ? */)
+            {
+                found_flag = true;
+            }
             // we found a matching register in the viewport
-            if(clickedReg)
+            if(found_flag && clickedReg)
                 *clickedReg = (REGISTER_NAME)it.key();
-            found_flag = true;
-            break;
-
+            if(found_flag)
+                break;
         }
         ++it;
     }
@@ -1504,8 +1675,37 @@ QString RegistersView::helpRegister(REGISTER_NAME reg)
     switch(reg)
     {
     //We don't display help messages for general purpose registers as they are very well-known.
+    case EFLAGS:
+    {
+        // generate a small HTML table to briefly list the flags, their bits and masks
+        std::vector<QString> flags =
+        {
+            tr("CF (Carry flag)"), "", tr("PF (Parity flag)"), "", tr("AF (Auxiliary Carry flag)"), "",
+            tr("ZF (Zero flag)"), tr("SF (Sign flag)"), tr("TF (Trap flag)"),
+            tr("IF (Interrupt enable flag)"), tr("DF (Direction flag)"), tr("OF (Overflow flag)")
+        };
+
+        QString bodyRows;
+        for(size_t nBit = 0; nBit < flags.size(); nBit++)
+        {
+            if(!flags[nBit].isEmpty())
+                bodyRows += QString("<tr><td align='center'>%1</td>"    // bit number
+                                    "<td align='right'>%2h</td>"        // mask
+                                    "<td>%3</td></tr>")                 // flag name
+                            .arg(nBit, 2)
+                            .arg(1 << nBit, 0, 16)
+                            .arg(flags[nBit]);
+        }
+
+        QString headerRow = QString("<tr><th>%1</th><th>%2</th><th>%3</th></tr>")
+                            .arg(tr("Bit #"), tr("Mask"), tr("Flag"));
+        return QString("<table cellspacing='7'>"
+                       " <thead>%1</thead>"
+                       " <tbody>%2</tbody>"
+                       "</table>").arg(headerRow).arg(bodyRows);
+    }
     case CF:
-        return tr("CF (bit 0) : Carry flag - Set if an arithmetic operation generates a carry or a borrow out of the mostsignificant bit of the result; cleared otherwise.\n"
+        return tr("CF (bit 0) : Carry flag - Set if an arithmetic operation generates a carry or a borrow out of the most-significant bit of the result; cleared otherwise.\n"
                   "This flag indicates an overflow condition for unsigned-integer arithmetic. It is also used in multiple-precision arithmetic.");
     case PF:
         return tr("PF (bit 2) : Parity flag - Set if the least-significant byte of the result contains an even number of 1 bits; cleared otherwise.");
@@ -1546,15 +1746,15 @@ QString RegistersView::helpRegister(REGISTER_NAME reg)
     case x87CW_IM:
         return tr("The invalid operation exception mask (bit 0). When the mask bit is set, its corresponding exception is blocked from being generated.");
     case x87CW_DM:
-        return tr("The denormal-operand exception mask (bit 2). When the mask bit is set, its corresponding exception is blocked from being generated.");
+        return tr("The denormal-operand exception mask (bit 1). When the mask bit is set, its corresponding exception is blocked from being generated.");
     case x87CW_ZM:
-        return tr("The floating-point divide-by-zero exception mask (bit 3). When the mask bit is set, its corresponding exception is blocked from being generated.");
+        return tr("The floating-point divide-by-zero exception mask (bit 2). When the mask bit is set, its corresponding exception is blocked from being generated.");
     case x87CW_OM:
-        return tr("The floating-point numeric overflow exception mask (bit 4). When the mask bit is set, its corresponding exception is blocked from being generated.");
+        return tr("The floating-point numeric overflow exception mask (bit 3). When the mask bit is set, its corresponding exception is blocked from being generated.");
     case x87CW_UM:
-        return tr("The potential floating-point numeric underflow condition mask (bit 5). When the mask bit is set, its corresponding exception is blocked from being generated.");
+        return tr("The potential floating-point numeric underflow condition mask (bit 4). When the mask bit is set, its corresponding exception is blocked from being generated.");
     case x87CW_PM:
-        return tr("The inexact-result/precision exception mask (bit 6). When the mask bit is set, its corresponding exception is blocked from being generated.");
+        return tr("The inexact-result/precision exception mask (bit 5). When the mask bit is set, its corresponding exception is blocked from being generated.");
 
     case x87SW_B:
         return tr("The busy flag (bit 15) indicates if the FPU is busy (B=1) while executing an instruction, or is idle (B=0).\n"
@@ -1577,15 +1777,15 @@ QString RegistersView::helpRegister(REGISTER_NAME reg)
     case x87SW_I:
         return tr("The processor reports an invalid operation exception (bit 0) in response to one or more invalid arithmetic operands.");
     case x87SW_D:
-        return tr("The processor reports the denormal-operand exception (bit 2) if an arithmetic instruction attempts to operate on a denormal operand.");
+        return tr("The processor reports the denormal-operand exception (bit 1) if an arithmetic instruction attempts to operate on a denormal operand.");
     case x87SW_Z:
-        return tr("The processor reports the floating-point divide-by-zero exception (bit 3) whenever an instruction attempts to divide a finite non-zero operand by 0.");
+        return tr("The processor reports the floating-point divide-by-zero exception (bit 2) whenever an instruction attempts to divide a finite non-zero operand by 0.");
     case x87SW_O:
-        return tr("The processor reports a floating-point numeric overflow exception (bit 4) whenever the rounded result of an instruction exceeds the largest allowable finite value that will fit into the destination operand.");
+        return tr("The processor reports a floating-point numeric overflow exception (bit 3) whenever the rounded result of an instruction exceeds the largest allowable finite value that will fit into the destination operand.");
     case x87SW_U:
-        return tr("The processor detects a potential floating-point numeric underflow condition (bit 5) whenever the result of rounding with unbounded exponent is non-zero and tiny.");
+        return tr("The processor detects a potential floating-point numeric underflow condition (bit 4) whenever the result of rounding with unbounded exponent is non-zero and tiny.");
     case x87SW_P:
-        return tr("The inexact-result/precision exception (bit 6) occurs if the result of an operation is not exactly representable in the destination format.");
+        return tr("The inexact-result/precision exception (bit 5) occurs if the result of an operation is not exactly representable in the destination format.");
 
     case MxCsr:
         return tr("The 32-bit MXCSR register contains control and status information for SIMD floating-point operations.");
@@ -1620,11 +1820,12 @@ QString RegistersView::helpRegister(REGISTER_NAME reg)
                   "denormal operand condition.");
     case MxCsr_RC:
         return tr("Bits 13 and 14 of the MXCSR register (the rounding control [RC] field) control how the results of SIMD floating-point instructions are rounded.");
+#ifdef X64DBG
     case LastError:
     {
         char dat[1024];
         LASTERROR* error;
-        error = (LASTERROR*)registerValue(&wRegDumpStruct, LastError);
+        error = (LASTERROR*)registerValue(&mRegDumpStruct, LastError);
         if(DbgFunctions()->StringFormatInline(QString().sprintf("{winerror@%X}", error->code).toUtf8().constData(), sizeof(dat), dat))
             return dat;
         else
@@ -1634,43 +1835,29 @@ QString RegistersView::helpRegister(REGISTER_NAME reg)
     {
         char dat[1024];
         LASTSTATUS* error;
-        error = (LASTSTATUS*)registerValue(&wRegDumpStruct, LastStatus);
+        error = (LASTSTATUS*)registerValue(&mRegDumpStruct, LastStatus);
         if(DbgFunctions()->StringFormatInline(QString().sprintf("{ntstatus@%X}", error->code).toUtf8().constData(), sizeof(dat), dat))
             return dat;
         else
             return tr("The NTSTATUS in the LastStatusValue field of the TEB.");
     }
-#ifdef _WIN64
+#endif
+#if defined(_WIN64) || defined(__x86_64__)
     case GS:
         return tr("The TEB of the current thread can be accessed as an offset of segment register GS (x64).\nThe TEB can be used to get a lot of information on the process without calling Win32 API.");
-#else //x86
+#else //x86-32
     case FS:
         return tr("The TEB of the current thread can be accessed as an offset of segment register FS (x86).\nThe TEB can be used to get a lot of information on the process without calling Win32 API.");
-#endif //_WIN64
+#endif //defined(_WIN64) || defined(__x86_64__)
+    case UNKNOWN:
     default:
-        return QString();
-    }
-}
-
-void RegistersView::CreateDumpNMenu(QMenu* dumpMenu)
-{
-    QList<QString> names;
-    CPUMultiDump* multiDump = mParent->getDumpWidget();
-    dumpMenu->setIcon(DIcon("dump.png"));
-    int maxDumps = multiDump->getMaxCPUTabs();
-    multiDump->getTabNames(names);
-    for(int i = 0; i < maxDumps; i++)
-    {
-        QAction* action = new QAction(names.at(i), this);
-        connect(action, SIGNAL(triggered()), this, SLOT(onFollowInDumpN()));
-        dumpMenu->addAction(action);
-        action->setData(i + 1);
+        return {};
     }
 }
 
 void RegistersView::mousePressEvent(QMouseEvent* event)
 {
-    if(!DbgIsDebugging())
+    if(!isActive)
         return;
 
     if(event->y() < yTopSpacing - mButtonHeight)
@@ -1687,34 +1874,20 @@ void RegistersView::mousePressEvent(QMouseEvent* event)
         // do we find a corresponding register?
         if(identifyRegister(y, x, &r))
         {
-            Disassembly* CPUDisassemblyView = mParent->getDisasmWidget();
-            if(CPUDisassemblyView->isHighlightMode())
-            {
-                if(mGPR.contains(r) && r != REGISTER_NAME::EFLAGS)
-                    CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::GeneralRegister, mRegisterMapping.constFind(r).value()));
-                else if(mFPUMMX.contains(r))
-                    CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::MmxRegister, mRegisterMapping.constFind(r).value()));
-                else if(mFPUXMM.contains(r))
-                    CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::XmmRegister, mRegisterMapping.constFind(r).value()));
-                else if(mFPUYMM.contains(r))
-                    CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::YmmRegister, mRegisterMapping.constFind(r).value()));
-                else if(mSEGMENTREGISTER.contains(r))
-                    CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::MemorySegment, mRegisterMapping.constFind(r).value()));
-                else
-                    mSelected = r;
-            }
-            else
-                mSelected = r;
+            mSelected = r;
             emit refresh();
         }
         else
+        {
             mSelected = UNKNOWN;
+        }
+        accessibilitySelectionChanged();
     }
 }
 
 void RegistersView::mouseMoveEvent(QMouseEvent* event)
 {
-    if(!DbgIsDebugging())
+    if(!isActive)
     {
         QScrollArea::mouseMoveEvent(event);
         setCursor(QCursor(Qt::ArrowCursor));
@@ -1743,75 +1916,102 @@ void RegistersView::mouseMoveEvent(QMouseEvent* event)
 
 void RegistersView::mouseDoubleClickEvent(QMouseEvent* event)
 {
-    if(!DbgIsDebugging() || event->button() != Qt::LeftButton)
-        return;
-    // get mouse position
-    const int y = (event->y() - yTopSpacing) / (double)mRowHeight;
-    const int x = event->x() / (double)mCharWidth;
-
-    // do we find a corresponding register?
-    if(!identifyRegister(y, x, 0))
-        return;
-    if(mSelected == CIP) //double clicked on CIP register
-        DbgCmdExec("disasm cip");
-    // is current register general purposes register or FPU register?
-    else if(mMODIFYDISPLAY.contains(mSelected))
-        wCM_Modify->trigger();
-    else if(mBOOLDISPLAY.contains(mSelected)) // is flag ?
-        wCM_ToggleValue->trigger();
-    else if(mCANSTOREADDRESS.contains(mSelected))
-        wCM_FollowInDisassembly->trigger();
+    Q_UNUSED(event);
 }
 
-void RegistersView::paintEvent(QPaintEvent* event)
+void RegistersView::updateCanvasSize()
 {
-    Q_UNUSED(event);
+    if(!mCanvas)
+        return;
 
-    if(mChangeViewButton != NULL)
+    int contentHeight = getEstimateHeight() + yTopSpacing * 2;
+    int contentWidth = 0;
+    for(auto it = mRegisterPlaces.begin(); it != mRegisterPlaces.end(); ++it)
     {
-        if(mShowFpu)
-            mChangeViewButton->setText(tr("Hide FPU"));
-        else
-            mChangeViewButton->setText(tr("Show FPU"));
+        int right = mCharWidth * (1 + it.value().start + it.value().labelwidth + it.value().valuesize) + mCharWidth;
+        if(right > contentWidth)
+            contentWidth = right;
     }
 
-    QPainter wPainter(this->viewport());
-    wPainter.fillRect(wPainter.viewport(), QBrush(ConfigColor("RegistersBackgroundColor")));
+    if(viewport())
+    {
+        if(contentWidth < viewport()->width())
+            contentWidth = viewport()->width();
+        if(contentHeight < viewport()->height())
+            contentHeight = viewport()->height();
+    }
 
-    // Don't draw the registers if a program isn't actually running
-    if(!DbgIsDebugging())
+    mCanvas->resize(contentWidth, contentHeight);
+}
+
+void RegistersView::paintRegisters(QPainter* p, const QRect & clip)
+{
+    p->setClipRect(clip);
+    p->setFont(font());
+    p->fillRect(mCanvas ? mCanvas->rect() : clip, QBrush(ConfigColor("RegistersBackgroundColor")));
+
+    if(!isActive)
         return;
 
     // Iterate all registers
     for(auto itr = mRegisterMapping.begin(); itr != mRegisterMapping.end(); itr++)
     {
         // Paint register at given position
-        drawRegister(&wPainter, itr.key(), registerValue(&wRegDumpStruct, itr.key()));
+        drawRegister(p, itr.key(), registerValue(&mRegDumpStruct, itr.key()));
     }
+}
+
+void RegistersView::paintEvent(QPaintEvent* event)
+{
+    QScrollArea::paintEvent(event);
+}
+
+void RegistersView::resizeEvent(QResizeEvent* event)
+{
+    QScrollArea::resizeEvent(event);
+    updateCanvasSize();
 }
 
 void RegistersView::keyPressEvent(QKeyEvent* event)
 {
-    if(!DbgIsDebugging())
-        return;
-    if(event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return)
-        wCM_Modify->trigger();
+    if(isActive)
+    {
+        int key = event->key();
+        REGISTER_NAME newRegister = UNKNOWN;
+
+        switch(key)
+        {
+        case Qt::Key_Left:
+            newRegister = mRegisterRelativePlaces[mSelected].left;
+            break;
+        case Qt::Key_Right:
+            newRegister = mRegisterRelativePlaces[mSelected].right;
+            break;
+        case Qt::Key_Up:
+            newRegister = mRegisterRelativePlaces[mSelected].up;
+            break;
+        case Qt::Key_Down:
+            newRegister = mRegisterRelativePlaces[mSelected].down;
+            break;
+        }
+
+        if(newRegister != UNKNOWN)
+        {
+            mSelected = newRegister;
+            ensureRegisterVisible(newRegister);
+            emit refresh();
+            accessibilitySelectionChanged();
+        }
+    }
+    QScrollArea::keyPressEvent(event);
 }
 
-QSize RegistersView::sizeHint() const
+void RegistersView::wheelEvent(QWheelEvent* event)
 {
-    // 32 character width
-    return QSize(32 * mCharWidth, this->viewport()->height());
-}
-
-void* RegistersView::operator new(size_t size)
-{
-    return _aligned_malloc(size, 16);
-}
-
-void RegistersView::operator delete(void* p)
-{
-    _aligned_free(p);
+    if(event->modifiers() == Qt::ControlModifier)
+        Config()->zoomFont("Registers", event);
+    else
+        QScrollArea::wheelEvent(event);
 }
 
 /**
@@ -1824,18 +2024,28 @@ QString RegistersView::getRegisterLabel(REGISTER_NAME register_selected)
     char label_text[MAX_LABEL_SIZE] = "";
     char module_text[MAX_MODULE_SIZE] = "";
     char string_text[MAX_STRING_SIZE] = "";
+    char status_text[MAX_STRING_SIZE] = "";
 
-    QString valueText = QString("%1").arg((* ((duint*) registerValue(&wRegDumpStruct, register_selected))), mRegisterPlaces[register_selected].valuesize, 16, QChar('0')).toUpper();
-    duint register_value = (* ((duint*) registerValue(&wRegDumpStruct, register_selected)));
+    QString valueText = QString("%1").arg((* ((duint*) registerValue(&mRegDumpStruct, register_selected))), mRegisterPlaces[register_selected].valuesize, 16, QChar('0')).toUpper();
+    duint register_value = (* ((duint*) registerValue(&mRegDumpStruct, register_selected)));
     QString newText = QString("");
 
     bool hasString = DbgGetStringAt(register_value, string_text);
     bool hasLabel = DbgGetLabelAt(register_value, SEG_DEFAULT, label_text);
     bool hasModule = DbgGetModuleAt(register_value, module_text);
+    bool hasStatusCode = register_selected == REGISTER_NAME::CAX && (register_value & ArchValue(0xF0000000, 0xFFFFFFFFF0000000)) == 0xC0000000;
+    hasStatusCode = hasStatusCode && DbgFunctions()->StringFormatInline(QString::asprintf("{ntstatus@%X}", static_cast<unsigned int>(register_value)).toUtf8().constData(), sizeof(status_text), status_text);
 
     if(hasString && !mONLYMODULEANDLABELDISPLAY.contains(register_selected))
     {
         newText = string_text;
+    }
+    else if(hasStatusCode)
+    {
+        auto colon = strchr(status_text, ':');
+        if(colon)
+            *colon = '\0';
+        newText = status_text;
     }
     else if(hasLabel && hasModule)
     {
@@ -1869,132 +2079,7 @@ QString RegistersView::getRegisterLabel(REGISTER_NAME register_selected)
         }
     }
 
-    return std::move(newText);
-}
-
-static QString fillValue(const char* value, int valsize = 2, bool bFpuRegistersLittleEndian = false)
-{
-    if(bFpuRegistersLittleEndian)
-        return QString(QByteArray(value, valsize).toHex()).toUpper();
-    else // Big Endian
-        return QString(ByteReverse(QByteArray(value, valsize)).toHex()).toUpper();
-}
-
-static QString composeRegTextXMM(const char* value, RegistersView::SIMD_REG_DISP_MODE wSIMDRegDispMode, bool bFpuRegistersLittleEndian)
-{
-    QString valueText;
-    switch(wSIMDRegDispMode)
-    {
-    default:
-    case RegistersView::SIMD_REG_DISP_HEX:
-    {
-        valueText = fillValue(value, 16, bFpuRegistersLittleEndian);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_DOUBLE:
-    {
-        const double* dbl_values = reinterpret_cast<const double*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(dbl_values[0]) + ' ' + QString::number(dbl_values[1]);
-        else // Big Endian
-            valueText = QString::number(dbl_values[1]) + ' ' + QString::number(dbl_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_FLOAT:
-    {
-        const float* flt_values = reinterpret_cast<const float*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(flt_values[0]) + ' ' + QString::number(flt_values[1]) + ' ' + QString::number(flt_values[2]) + ' ' + QString::number(flt_values[3]);
-        else // Big Endian
-            valueText = QString::number(flt_values[3]) + ' ' + QString::number(flt_values[2]) + ' ' + QString::number(flt_values[1]) + ' ' + QString::number(flt_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_WORD_HEX:
-    {
-        if(bFpuRegistersLittleEndian)
-            valueText = fillValue(value) + ' ' + fillValue(value + 1 * 2) + ' ' + fillValue(value + 2 * 2) + ' ' + fillValue(value + 3 * 2)
-                        + ' ' + fillValue(value + 4 * 2) + ' ' + fillValue(value + 5 * 2) + ' ' + fillValue(value + 6 * 2) + ' ' + fillValue(value + 7 * 2);
-        else // Big Endian
-            valueText = fillValue(value + 7 * 2) + ' ' + fillValue(value + 6 * 2) + ' ' + fillValue(value + 5 * 2) + ' ' + fillValue(value + 4 * 2)
-                        + ' ' + fillValue(value + 3 * 2) + ' ' + fillValue(value + 2 * 2) + ' ' + fillValue(value + 1 * 2) + ' ' + fillValue(value);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_WORD_SIGNED:
-    {
-        const short* sword_values = reinterpret_cast<const short*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(sword_values[0]) + ' ' + QString::number(sword_values[1]) + ' ' + QString::number(sword_values[2]) + ' ' + QString::number(sword_values[3])
-                        + ' ' + QString::number(sword_values[4]) + ' ' + QString::number(sword_values[5]) + ' ' + QString::number(sword_values[6]) + ' ' + QString::number(sword_values[7]);
-        else // Big Endian
-            valueText = QString::number(sword_values[7]) + ' ' + QString::number(sword_values[6]) + ' ' + QString::number(sword_values[5]) + ' ' + QString::number(sword_values[4])
-                        + ' ' + QString::number(sword_values[3]) + ' ' + QString::number(sword_values[2]) + ' ' + QString::number(sword_values[1]) + ' ' + QString::number(sword_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_WORD_UNSIGNED:
-    {
-        const unsigned short* uword_values = reinterpret_cast<const unsigned short*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(uword_values[0]) + ' ' + QString::number(uword_values[1]) + ' ' + QString::number(uword_values[2]) + ' ' + QString::number(uword_values[3])
-                        + ' ' + QString::number(uword_values[4]) + ' ' + QString::number(uword_values[5]) + ' ' + QString::number(uword_values[6]) + ' ' + QString::number(uword_values[7]);
-        else // Big Endian
-            valueText = QString::number(uword_values[7]) + ' ' + QString::number(uword_values[6]) + ' ' + QString::number(uword_values[5]) + ' ' + QString::number(uword_values[4])
-                        + ' ' + QString::number(uword_values[3]) + ' ' + QString::number(uword_values[2]) + ' ' + QString::number(uword_values[1]) + ' ' + QString::number(uword_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_DWORD_HEX:
-    {
-        if(bFpuRegistersLittleEndian)
-            valueText = fillValue(value, 4) + ' ' +  fillValue(value + 1 * 4, 4) + ' ' +  fillValue(value + 2 * 4, 4) + ' ' +  fillValue(value + 3 * 4, 4);
-        else // Big Endian
-            valueText = fillValue(value + 3 * 4, 4) + ' ' +  fillValue(value + 2 * 4, 4) + ' ' +  fillValue(value + 1 * 4, 4) + ' ' +  fillValue(value, 4);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_DWORD_SIGNED:
-    {
-        const int* sdword_values = reinterpret_cast<const int*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(sdword_values[0]) + ' ' + QString::number(sdword_values[1]) + ' ' + QString::number(sdword_values[2]) + ' ' + QString::number(sdword_values[3]);
-        else // Big Endian
-            valueText = QString::number(sdword_values[3]) + ' ' + QString::number(sdword_values[2]) + ' ' + QString::number(sdword_values[1]) + ' ' + QString::number(sdword_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_DWORD_UNSIGNED:
-    {
-        const unsigned int* udword_values = reinterpret_cast<const unsigned int*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(udword_values[0]) + ' ' + QString::number(udword_values[1]) + ' ' + QString::number(udword_values[2]) + ' ' + QString::number(udword_values[3]);
-        else // Big Endian
-            valueText = QString::number(udword_values[3]) + ' ' + QString::number(udword_values[2]) + ' ' + QString::number(udword_values[1]) + ' ' + QString::number(udword_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_QWORD_HEX:
-    {
-        if(bFpuRegistersLittleEndian)
-            valueText = fillValue(value, 8) + ' ' + fillValue(value + 8, 8);
-        else // Big Endian
-            valueText = fillValue(value + 8, 8) + ' ' + fillValue(value, 8);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_QWORD_SIGNED:
-    {
-        const long long* sqword_values = reinterpret_cast<const long long*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(sqword_values[0]) + ' ' + QString::number(sqword_values[1]);
-        else // Big Endian
-            valueText = QString::number(sqword_values[1]) + ' ' + QString::number(sqword_values[0]);
-    }
-    break;
-    case RegistersView::SIMD_REG_DISP_QWORD_UNSIGNED:
-    {
-        const unsigned long long* uqword_values = reinterpret_cast<const unsigned long long*>(value);
-        if(bFpuRegistersLittleEndian)
-            valueText = QString::number(uqword_values[0]) + ' ' + QString::number(uqword_values[1]);
-        else // Big Endian
-            valueText = QString::number(uqword_values[1]) + ' ' + QString::number(uqword_values[0]);
-    }
-    break;
-    }
-    return std::move(valueText);
+    return newText;
 }
 
 /**
@@ -2014,7 +2099,7 @@ QString RegistersView::GetRegStringValueFromValue(REGISTER_NAME reg, const char*
     else if(mUSHORTDISPLAY.contains(reg))
         valueText = QString("%1").arg((* ((const unsigned short*) value)), mRegisterPlaces[reg].valuesize, 16, QChar('0')).toUpper();
     else if(mDWORDDISPLAY.contains(reg))
-        valueText = QString("%1").arg((* ((const DWORD*) value)), mRegisterPlaces[reg].valuesize, 16, QChar('0')).toUpper();
+        valueText = QString("%1").arg((* ((const uint32_t*) value)), mRegisterPlaces[reg].valuesize, 16, QChar('0')).toUpper();
     else if(mBOOLDISPLAY.contains(reg))
         valueText = QString("%1").arg((* ((const bool*) value)), mRegisterPlaces[reg].valuesize, 16, QChar('0')).toUpper();
     else if(mFIELDVALUE.contains(reg))
@@ -2055,6 +2140,7 @@ QString RegistersView::GetRegStringValueFromValue(REGISTER_NAME reg, const char*
             valueText += QString(")");
         }
     }
+#ifdef X64DBG
     else if(reg == LastError)
     {
         LASTERROR* data = (LASTERROR*)value;
@@ -2073,32 +2159,49 @@ QString RegistersView::GetRegStringValueFromValue(REGISTER_NAME reg, const char*
             valueText = QString().sprintf("%08X", data->code);
         mRegisterPlaces[LastStatus].valuesize = valueText.length();
     }
+#endif
+    else if(mFPUOpmask.contains(reg))
+    {
+        valueText = QString("%1").arg((* ((const quint64*) value)), 16, 16, QChar('0')).toUpper();
+    }
     else
     {
-        SIZE_T size = GetSizeRegister(reg);
+        size_t size = GetSizeRegister(reg);
         bool bFpuRegistersLittleEndian = ConfigBool("Gui", "FpuRegistersLittleEndian");
         if(size != 0)
         {
             if(mFPUXMM.contains(reg))
-                valueText = composeRegTextXMM(value, wSIMDRegDispMode, bFpuRegistersLittleEndian);
-            else if(mFPUYMM.contains(reg))
             {
-                if(wSIMDRegDispMode == SIMD_REG_DISP_HEX)
-                    valueText = fillValue(value, size, bFpuRegistersLittleEndian);
-                else if(bFpuRegistersLittleEndian)
-                    valueText = composeRegTextXMM(value, wSIMDRegDispMode, bFpuRegistersLittleEndian) + ' ' + composeRegTextXMM(value + 16, wSIMDRegDispMode, bFpuRegistersLittleEndian);
-                else
-                    valueText = composeRegTextXMM(value + 16, wSIMDRegDispMode, bFpuRegistersLittleEndian) + ' ' + composeRegTextXMM(value, wSIMDRegDispMode, bFpuRegistersLittleEndian);
+                switch(mXMMMode)
+                {
+                case 0:
+                    valueText = GetDataTypeString(value, size, enc_xmmword);
+                    break;
+                case 1:
+                    valueText = GetDataTypeString(value, size, enc_ymmword);
+                    break;
+                case 2:
+                    valueText = GetDataTypeString(value, size, enc_zmmword);
+                    break;
+                }
             }
             else
+            {
                 valueText = fillValue(value, size, bFpuRegistersLittleEndian);
+            }
         }
         else
             valueText = QString("???");
     }
 
-    return std::move(valueText);
+    return valueText;
 }
+
+typedef struct
+{
+    const char* string;
+    unsigned int value;
+} STRING_VALUE_TABLE_t;
 
 #define MxCsr_RC_NEAR 0
 #define MxCsr_RC_NEGATIVE 1
@@ -2333,11 +2436,24 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
         p->restore();
         */
 
-        // draw name of value
-        int width = fontMetrics.width(mRegisterMapping[reg]);
+        //get the register name
+        QString regName = mRegisterMapping[reg];
+        // change the name from XMM to YMM and ZMM depending on mXMMMode
+        if(regName.size() > 3 && mXMMMode != 0 && regName[0] == 'X' && regName[1] == 'M' && regName[2] == 'M')
+        {
+            if(mXMMMode == 1)
+            {
+                regName[0] = 'Y';
+            }
+            else if(mXMMMode == 2)
+            {
+                regName[0] = 'Z';
+            }
+        }
+        int width = FONT_WIDTH(fontMetrics, regName);
 
         // set the color of the register label
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
         switch(reg)
         {
         case CCX: //arg1
@@ -2351,22 +2467,21 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
             p->setPen(ConfigColor("RegistersArgumentLabelColor"));
             break;
         default:
-#endif //_WIN64
+#endif //defined(_WIN64) || defined(__x86_64__)
             p->setPen(ConfigColor("RegistersLabelColor"));
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
             break;
         }
-#endif //_WIN64
+#endif //defined(_WIN64) || defined(__x86_64__)
 
-        //draw the register name
-        auto regName = mRegisterMapping[reg];
+        // draw name of value
         p->drawText(x, y, width, mRowHeight, Qt::AlignVCenter, regName);
 
         //highlight the register based on access
         uint8_t highlight = 0;
         for(const auto & reg : mHighlightRegs)
         {
-            if(!CapstoneTokenizer::tokenTextPoolEquals(regName, reg.first))
+            if(!ZydisTokenizer::tokenTextPoolEquals(regName, reg.first))
                 continue;
             highlight = reg.second;
             break;
@@ -2400,7 +2515,7 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
         //p->drawText(offset,mRowHeight*(mRegisterPlaces[reg].line+1),mRegisterMapping[reg]);
 
         //set highlighting
-        if(DbgIsDebugging() && mRegisterUpdates.contains(reg))
+        if(isActive && mRegisterUpdates.contains(reg))
             p->setPen(ConfigColor("RegistersModifiedColor"));
         else
             p->setPen(ConfigColor("RegistersColor"));
@@ -2409,7 +2524,7 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
         QString valueText = GetRegStringValueFromValue(reg, value);
 
         //selection
-        width = fontMetrics.width(valueText);
+        width = FONT_WIDTH(fontMetrics, valueText);
         if(mSelected == reg)
         {
             p->fillRect(x, y, width, mRowHeight, QBrush(ConfigColor("RegistersSelectionColor")));
@@ -2422,7 +2537,7 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
 
         x += width;
 
-        if(mFPUx87_80BITSDISPLAY.contains(reg) && DbgIsDebugging())
+        if(mFPUx87_80BITSDISPLAY.contains(reg) && isActive)
         {
             p->setPen(ConfigColor("RegistersExtraInfoColor"));
             x += 1 * mCharWidth; //1 space
@@ -2430,8 +2545,15 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
             if(mRegisterUpdates.contains(x87SW_TOP))
                 p->setPen(ConfigColor("RegistersModifiedColor"));
 
-            newText = QString("ST%1 ").arg(((X87FPUREGISTER*) registerValue(&wRegDumpStruct, reg))->st_value);
-            width = fontMetrics.width(newText);
+            if(reg >= x87r0 && reg <= x87r7)
+            {
+                newText = QString("ST%1 ").arg(((X87FPUREGISTER*) registerValue(&mRegDumpStruct, reg))->st_value);
+            }
+            else
+            {
+                newText = QString("x87r%1 ").arg((mRegDumpStruct.x87StatusWordFields.TOP + (reg - x87st0)) & 7);
+            }
+            width = FONT_WIDTH(fontMetrics, newText);
             p->drawText(x, y, width, mRowHeight, Qt::AlignVCenter, newText);
 
             x += width;
@@ -2440,42 +2562,12 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
 
             p->setPen(ConfigColor("RegistersExtraInfoColor"));
 
-            if(reg == x87r0 && mRegisterUpdates.contains(x87TW_0))
-            {
+            if(reg >= x87r0 && reg <= x87r7 && mRegisterUpdates.contains((REGISTER_NAME)(x87TW_0 + (reg - x87r0))))
                 p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r1 && mRegisterUpdates.contains(x87TW_1))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r2 && mRegisterUpdates.contains(x87TW_2))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r3 && mRegisterUpdates.contains(x87TW_3))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r4 && mRegisterUpdates.contains(x87TW_4))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r5 && mRegisterUpdates.contains(x87TW_5))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r6 && mRegisterUpdates.contains(x87TW_6))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
-            else if(reg == x87r7 && mRegisterUpdates.contains(x87TW_7))
-            {
-                p->setPen(ConfigColor("RegistersModifiedColor"));
-            }
 
-            newText += GetTagWordStateString(((X87FPUREGISTER*) registerValue(&wRegDumpStruct, reg))->tag) + QString(" ");
+            newText += GetTagWordStateString(((X87FPUREGISTER*) registerValue(&mRegDumpStruct, reg))->tag) + QString(" ");
 
-            width = fontMetrics.width(newText);
+            width = FONT_WIDTH(fontMetrics, newText);
             p->drawText(x, y, width, mRowHeight, Qt::AlignVCenter, newText);
 
             x += width;
@@ -2484,11 +2576,11 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
 
             p->setPen(ConfigColor("RegistersExtraInfoColor"));
 
-            if(DbgIsDebugging() && mRegisterUpdates.contains(reg))
+            if(isActive && mRegisterUpdates.contains(reg))
                 p->setPen(ConfigColor("RegistersModifiedColor"));
 
-            newText += ToLongDoubleString(((X87FPUREGISTER*) registerValue(&wRegDumpStruct, reg))->data);
-            width = fontMetrics.width(newText);
+            newText += ToLongDoubleString(((X87FPUREGISTER*) registerValue(&mRegDumpStruct, reg))->data);
+            width = FONT_WIDTH(fontMetrics, newText);
             p->drawText(x, y, width, mRowHeight, Qt::AlignVCenter, newText);
         }
 
@@ -2502,7 +2594,7 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
             // are there additional informations?
             if(newText != "")
             {
-                width = fontMetrics.width(newText);
+                width = FONT_WIDTH(fontMetrics, newText);
                 p->setPen(ConfigColor("RegistersExtraInfoColor"));
                 p->drawText(x, y, width, mRowHeight, Qt::AlignVCenter, newText);
                 //p->drawText(x,mRowHeight*(mRegisterPlaces[reg].line+1),newText);
@@ -2511,383 +2603,17 @@ void RegistersView::drawRegister(QPainter* p, REGISTER_NAME reg, char* value)
     }
 }
 
-void RegistersView::updateRegistersSlot()
-{
-    // read registers
-    REGDUMP z;
-    DbgGetRegDumpEx(&z, sizeof(REGDUMP));
-    // update gui
-    setRegisters(&z);
-}
-
-void RegistersView::ModifyFields(const QString & title, STRING_VALUE_TABLE_t* table, SIZE_T size)
-{
-    SelectFields mSelectFields(this);
-    QListWidget* mQListWidget = mSelectFields.GetList();
-
-    QStringList items;
-    unsigned int i;
-
-    for(i = 0; i < size; i++)
-        items << QApplication::translate("RegistersView_ConstantsOfRegisters", table[i].string) + QString(" (%1)").arg(table[i].value, 0, 16);
-
-    mQListWidget->addItems(items);
-
-    mSelectFields.setWindowTitle(title);
-    if(mSelectFields.exec() != QDialog::Accepted)
-        return;
-
-    if(mQListWidget->selectedItems().count() != 1)
-        return;
-
-    QListWidgetItem* item = mQListWidget->takeItem(mQListWidget->currentRow());
-
-    duint value;
-
-    for(i = 0; i < size; i++)
-    {
-        if(QApplication::translate("RegistersView_ConstantsOfRegisters", table[i].string) + QString(" (%1)").arg(table[i].value, 0, 16) == item->text())
-            break;
-    }
-
-    value = table[i].value;
-
-    setRegister(mSelected, (duint)value);
-    delete item;
-}
-
-#define MODIFY_FIELDS_DISPLAY(prefix, title, table) ModifyFields(prefix + QChar(' ') + QString(title), (STRING_VALUE_TABLE_t *) & table, SIZE_TABLE(table) )
-
-/**
- * @brief   This function displays the appropriate edit dialog according to selected register
- * @return  Nothing.
- */
-
-void RegistersView::displayEditDialog()
-{
-    if(mFPU.contains(mSelected))
-    {
-        if(mTAGWORD.contains(mSelected))
-            MODIFY_FIELDS_DISPLAY(tr("Edit"), "Tag " + mRegisterMapping.constFind(mSelected).value(), TagWordValueStringTable);
-        else if(mSelected == MxCsr_RC)
-            MODIFY_FIELDS_DISPLAY(tr("Edit"), "MxCsr_RC", MxCsrRCValueStringTable);
-        else if(mSelected == x87CW_RC)
-            MODIFY_FIELDS_DISPLAY(tr("Edit"), "x87CW_RC", ControlWordRCValueStringTable);
-        else if(mSelected == x87CW_PC)
-            MODIFY_FIELDS_DISPLAY(tr("Edit"), "x87CW_PC", ControlWordPCValueStringTable);
-        else if(mSelected == x87SW_TOP)
-            MODIFY_FIELDS_DISPLAY(tr("Edit"), "x87SW_TOP", StatusWordTOPValueStringTable);
-        else if(mFPUYMM.contains(mSelected))
-        {
-            EditFloatRegister mEditFloat(256, this);
-            mEditFloat.setWindowTitle(tr("Edit YMM register"));
-            mEditFloat.loadData(registerValue(&wRegDumpStruct, mSelected));
-            mEditFloat.show();
-            mEditFloat.selectAllText();
-            if(mEditFloat.exec() == QDialog::Accepted)
-                setRegister(mSelected, (duint)mEditFloat.getData());
-        }
-        else if(mFPUXMM.contains(mSelected))
-        {
-            EditFloatRegister mEditFloat(128, this);
-            mEditFloat.setWindowTitle(tr("Edit XMM register"));
-            mEditFloat.loadData(registerValue(&wRegDumpStruct, mSelected));
-            mEditFloat.show();
-            mEditFloat.selectAllText();
-            if(mEditFloat.exec() == QDialog::Accepted)
-                setRegister(mSelected, (duint)mEditFloat.getData());
-        }
-        else if(mFPUMMX.contains(mSelected))
-        {
-            EditFloatRegister mEditFloat(64, this);
-            mEditFloat.setWindowTitle(tr("Edit MMX register"));
-            mEditFloat.loadData(registerValue(&wRegDumpStruct, mSelected));
-            mEditFloat.show();
-            mEditFloat.selectAllText();
-            if(mEditFloat.exec() == QDialog::Accepted)
-                setRegister(mSelected, (duint)mEditFloat.getData());
-        }
-        else
-        {
-            bool errorinput = false;
-            LineEditDialog mLineEdit(this);
-
-            mLineEdit.setText(GetRegStringValueFromValue(mSelected,  registerValue(&wRegDumpStruct, mSelected)));
-            mLineEdit.setWindowTitle(tr("Edit FPU register"));
-            mLineEdit.setWindowIcon(DIcon("log.png"));
-            mLineEdit.setCursorPosition(0);
-            auto sizeRegister = int(GetSizeRegister(mSelected));
-            if(sizeRegister == 10)
-                mLineEdit.setFpuMode();
-            mLineEdit.ForceSize(sizeRegister * 2);
-            do
-            {
-                errorinput = false;
-                mLineEdit.show();
-                mLineEdit.selectAllText();
-                if(mLineEdit.exec() != QDialog::Accepted)
-                    return; //pressed cancel
-                else
-                {
-                    bool ok = false;
-                    duint fpuvalue;
-
-                    if(mUSHORTDISPLAY.contains(mSelected))
-                        fpuvalue = (duint) mLineEdit.editText.toUShort(&ok, 16);
-                    else if(mDWORDDISPLAY.contains(mSelected))
-                        fpuvalue = mLineEdit.editText.toUInt(&ok, 16);
-                    else if(mFPUx87_80BITSDISPLAY.contains(mSelected))
-                    {
-                        if(sizeRegister == 10 && mLineEdit.editText.contains(QChar('.')))
-                        {
-                            char number[10];
-                            str2ld(mLineEdit.editText.toUtf8().constData(), number);
-                            setRegister(mSelected, reinterpret_cast<duint>(number));
-                            return;
-                        }
-                        else
-                        {
-                            QByteArray pArray =  mLineEdit.editText.toLocal8Bit();
-
-                            if(pArray.size() == sizeRegister * 2)
-                            {
-                                char* pData = (char*) calloc(1, sizeof(char) * sizeRegister);
-
-                                if(pData != NULL)
-                                {
-                                    ok = true;
-                                    char actual_char[3];
-                                    for(int i = 0; i < sizeRegister; i++)
-                                    {
-                                        memset(actual_char, 0, sizeof(actual_char));
-                                        memcpy(actual_char, (char*) pArray.data() + (i * 2), 2);
-                                        if(! isxdigit(actual_char[0]) || ! isxdigit(actual_char[1]))
-                                        {
-                                            ok = false;
-                                            break;
-                                        }
-                                        pData[i] = (char)strtol(actual_char, NULL, 16);
-                                    }
-
-                                    if(ok)
-                                    {
-                                        if(!ConfigBool("Gui", "FpuRegistersLittleEndian")) // reverse byte order if it is big-endian
-                                        {
-                                            pArray = ByteReverse(QByteArray(pData, sizeRegister));
-                                            setRegister(mSelected, reinterpret_cast<duint>(pArray.constData()));
-                                        }
-                                        else
-                                            setRegister(mSelected, reinterpret_cast<duint>(pData));
-                                    }
-
-                                    free(pData);
-
-                                    if(ok)
-                                        return;
-                                }
-                            }
-                        }
-                    }
-                    if(!ok)
-                    {
-                        errorinput = true;
-
-                        SimpleWarningBox(this, tr("ERROR CONVERTING TO HEX"), tr("ERROR CONVERTING TO HEX"));
-                    }
-                    else
-                        setRegister(mSelected, fpuvalue);
-                }
-            }
-            while(errorinput);
-        }
-    }
-    else if(mSelected == LastError)
-    {
-        bool errorinput = false;
-        LineEditDialog mLineEdit(this);
-        LASTERROR* error = (LASTERROR*)registerValue(&wRegDumpStruct, LastError);
-        mLineEdit.setText(QString::number(error->code, 16));
-        mLineEdit.setWindowTitle(tr("Set Last Error"));
-        mLineEdit.setCursorPosition(0);
-        do
-        {
-            errorinput = true;
-            mLineEdit.show();
-            mLineEdit.selectAllText();
-            if(mLineEdit.exec() != QDialog::Accepted)
-                return;
-            if(DbgIsValidExpression(mLineEdit.editText.toUtf8().constData()))
-                errorinput = false;
-        }
-        while(errorinput);
-        setRegister(LastError, DbgValFromString(mLineEdit.editText.toUtf8().constData()));
-    }
-    else if(mSelected == LastStatus)
-    {
-        bool statusinput = false;
-        LineEditDialog mLineEdit(this);
-        LASTSTATUS* status = (LASTSTATUS*)registerValue(&wRegDumpStruct, LastStatus);
-        mLineEdit.setText(QString::number(status->code, 16));
-        mLineEdit.setWindowTitle(tr("Set Last Status"));
-        mLineEdit.setCursorPosition(0);
-        do
-        {
-            statusinput = true;
-            mLineEdit.show();
-            mLineEdit.selectAllText();
-            if(mLineEdit.exec() != QDialog::Accepted)
-                return;
-            if(DbgIsValidExpression(mLineEdit.editText.toUtf8().constData()))
-                statusinput = false;
-        }
-        while(statusinput);
-        setRegister(LastStatus, DbgValFromString(mLineEdit.editText.toUtf8().constData()));
-    }
-    else
-    {
-        WordEditDialog wEditDial(this);
-        wEditDial.setup(tr("Edit"), (* ((duint*) registerValue(&wRegDumpStruct, mSelected))), sizeof(dsint));
-        if(wEditDial.exec() == QDialog::Accepted) //OK button clicked
-            setRegister(mSelected, wEditDial.getVal());
-    }
-}
-
-void RegistersView::onIncrementx87StackAction()
-{
-    if(mFPUx87_80BITSDISPLAY.contains(mSelected))
-        setRegister(x87SW_TOP, ((* ((duint*) registerValue(&wRegDumpStruct, x87SW_TOP))) + 1) % 8);
-}
-
-void RegistersView::onDecrementx87StackAction()
-{
-    if(mFPUx87_80BITSDISPLAY.contains(mSelected))
-        setRegister(x87SW_TOP, ((* ((duint*) registerValue(&wRegDumpStruct, x87SW_TOP))) - 1) % 8);
-}
-
-void RegistersView::onIncrementAction()
-{
-    if(mINCREMENTDECREMET.contains(mSelected))
-        setRegister(mSelected, (* ((duint*) registerValue(&wRegDumpStruct, mSelected))) + 1);
-}
-
-void RegistersView::onDecrementAction()
-{
-    if(mINCREMENTDECREMET.contains(mSelected))
-        setRegister(mSelected, (* ((duint*) registerValue(&wRegDumpStruct, mSelected))) - 1);
-}
-
-void RegistersView::onIncrementPtrSize()
-{
-    if(mINCREMENTDECREMET.contains(mSelected))
-        setRegister(mSelected, (* ((duint*) registerValue(&wRegDumpStruct, mSelected))) + sizeof(void*));
-}
-
-void RegistersView::onDecrementPtrSize()
-{
-    if(mINCREMENTDECREMET.contains(mSelected))
-        setRegister(mSelected, (* ((duint*) registerValue(&wRegDumpStruct, mSelected))) - sizeof(void*));
-}
-
-void RegistersView::onPushAction()
-{
-    duint csp = (* ((duint*) registerValue(&wRegDumpStruct, CSP))) - sizeof(void*);
-    duint regVal = 0;
-    regVal = * ((duint*) registerValue(&wRegDumpStruct, mSelected));
-    setRegister(CSP, csp);
-    DbgMemWrite(csp, (const unsigned char*)&regVal, sizeof(void*));
-}
-
-void RegistersView::onPopAction()
-{
-    duint csp = (* ((duint*) registerValue(&wRegDumpStruct, CSP)));
-    duint newVal;
-    DbgMemRead(csp, (unsigned char*)&newVal, sizeof(void*));
-    setRegister(CSP, csp + sizeof(void*));
-    setRegister(mSelected, newVal);
-}
-
-void RegistersView::onZeroAction()
-{
-    if(mSETONEZEROTOGGLE.contains(mSelected))
-        setRegister(mSelected, 0);
-}
-
-void RegistersView::onSetToOneAction()
-{
-    if(mSETONEZEROTOGGLE.contains(mSelected))
-        setRegister(mSelected, 1);
-}
-
-void RegistersView::onModifyAction()
-{
-    if(mMODIFYDISPLAY.contains(mSelected))
-        displayEditDialog();
-}
-
-void RegistersView::onToggleValueAction()
-{
-    if(mBOOLDISPLAY.contains(mSelected))
-    {
-        int value = (int)(* (bool*) registerValue(&wRegDumpStruct, mSelected));
-        setRegister(mSelected, value ^ 1);
-    }
-}
-
-void RegistersView::onUndoAction()
-{
-    if(mUNDODISPLAY.contains(mSelected))
-    {
-        if(mFPUMMX.contains(mSelected) || mFPUXMM.contains(mSelected) || mFPUYMM.contains(mSelected) || mFPUx87_80BITSDISPLAY.contains(mSelected))
-            setRegister(mSelected, (duint)registerValue(&wCipRegDumpStruct, mSelected));
-        else
-            setRegister(mSelected, *(duint*)registerValue(&wCipRegDumpStruct, mSelected));
-    }
-}
-
-void RegistersView::onCopyToClipboardAction()
-{
-    QClipboard* clipboard = QApplication::clipboard();
-    clipboard->setText(GetRegStringValueFromValue(mSelected, registerValue(&wRegDumpStruct, mSelected)));
-}
-
-void RegistersView::onCopySymbolToClipboardAction()
-{
-    if(mLABELDISPLAY.contains(mSelected))
-    {
-        QClipboard* clipboard = QApplication::clipboard();
-        QString symbol = getRegisterLabel(mSelected);
-        if(symbol != "")
-            clipboard->setText(symbol);
-    }
-}
-
-void RegistersView::onHighlightSlot()
-{
-    Disassembly* CPUDisassemblyView = mParent->getDisasmWidget();
-    if(mGPR.contains(mSelected) && mSelected != REGISTER_NAME::EFLAGS)
-        CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::GeneralRegister, mRegisterMapping.constFind(mSelected).value()));
-    else if(mSEGMENTREGISTER.contains(mSelected))
-        CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::MemorySegment, mRegisterMapping.constFind(mSelected).value()));
-    else if(mFPUMMX.contains(mSelected))
-        CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::MmxRegister, mRegisterMapping.constFind(mSelected).value()));
-    else if(mFPUXMM.contains(mSelected))
-        CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::XmmRegister, mRegisterMapping.constFind(mSelected).value()));
-    else if(mFPUYMM.contains(mSelected))
-        CPUDisassemblyView->hightlightToken(CapstoneTokenizer::SingleToken(CapstoneTokenizer::TokenType::YmmRegister, mRegisterMapping.constFind(mSelected).value()));
-    CPUDisassemblyView->reloadData();
-}
-
 void RegistersView::appendRegister(QString & text, REGISTER_NAME reg, const char* name64, const char* name32)
 {
     QString symbol;
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
     Q_UNUSED(name32);
     text.append(name64);
-#else //x86
+#else //x86-32
     Q_UNUSED(name64);
     text.append(name32);
-#endif //_WIN64
-    text.append(GetRegStringValueFromValue(reg, registerValue(&wRegDumpStruct, reg)));
+#endif //defined(_WIN64) || defined(__x86_64__)
+    text.append(GetRegStringValueFromValue(reg, registerValue(&mRegDumpStruct, reg)));
     symbol = getRegisterLabel(reg);
     if(symbol != "")
     {
@@ -2895,6 +2621,170 @@ void RegistersView::appendRegister(QString & text, REGISTER_NAME reg, const char
         text.append(symbol);
     }
     text.append("\r\n");
+}
+
+void RegistersView::setupSIMDModeMenu()
+{
+    const QAction* selectedAction = nullptr;
+    // Find out which mode is selected by the user
+    switch(ConfigUint("Gui", "SIMDRegistersDisplayMode"))
+    {
+    case 0:
+        selectedAction = SIMDHex;
+        break;
+    case 1:
+        selectedAction = SIMDFloat;
+        break;
+    case 2:
+        selectedAction = SIMDDouble;
+        break;
+    case 3:
+        selectedAction = SIMDSWord;
+        break;
+    case 6:
+        selectedAction = SIMDUWord;
+        break;
+    case 9:
+        selectedAction = SIMDHWord;
+        break;
+    case 4:
+        selectedAction = SIMDSDWord;
+        break;
+    case 7:
+        selectedAction = SIMDUDWord;
+        break;
+    case 10:
+        selectedAction = SIMDHDWord;
+        break;
+    case 5:
+        selectedAction = SIMDSQWord;
+        break;
+    case 8:
+        selectedAction = SIMDUQWord;
+        break;
+    case 11:
+        selectedAction = SIMDHQWord;
+        break;
+    }
+    // Check that action if it is selected, uncheck otherwise
+    SIMDHex->setChecked(SIMDHex == selectedAction);
+    SIMDFloat->setChecked(SIMDFloat == selectedAction);
+    SIMDDouble->setChecked(SIMDDouble == selectedAction);
+    SIMDSWord->setChecked(SIMDSWord == selectedAction);
+    SIMDUWord->setChecked(SIMDUWord == selectedAction);
+    SIMDHWord->setChecked(SIMDHWord == selectedAction);
+    SIMDSDWord->setChecked(SIMDSDWord == selectedAction);
+    SIMDUDWord->setChecked(SIMDUDWord == selectedAction);
+    SIMDHDWord->setChecked(SIMDHDWord == selectedAction);
+    SIMDSQWord->setChecked(SIMDSQWord == selectedAction);
+    SIMDUQWord->setChecked(SIMDUQWord == selectedAction);
+    SIMDHQWord->setChecked(SIMDHQWord == selectedAction);
+}
+
+void RegistersView::onChangeFPUViewAction()
+{
+    ShowFPU(!mShowFpu);
+}
+
+void RegistersView::onSIMDMode()
+{
+    Config()->setUint("Gui", "SIMDRegistersDisplayMode", dynamic_cast<QAction*>(sender())->data().toInt());
+    emit refresh();
+#ifdef X64DBG
+    GuiUpdateDisassemblyView(); // refresh display mode for data in disassembly
+#endif
+}
+
+static bool isXmmRegisterNonZero(const XMMREGISTER& reg)
+{
+    return reg.Low != 0 || reg.High != 0;
+}
+
+static bool isZmmRegisterNonZero(const ZMMREGISTER& reg)
+{
+    return isXmmRegisterNonZero(reg.Low.Low)
+           || isXmmRegisterNonZero(reg.Low.High)
+           || isXmmRegisterNonZero(reg.High.Low)
+           || isXmmRegisterNonZero(reg.High.High);
+}
+
+// detect XMM/YMM/ZMM Mode. Return 2 if AVX-512 states are nonzero, 1 if AVX states are nonzero, 0 if AVX states are all zero.
+static int detectXMMMode(const ZMMREGISTER* ZmmRegisters)
+{
+    bool avxHigh = false;
+    for(int i = 0; i < ArchValue(8, 32); i++)
+    {
+        avxHigh = avxHigh || isXmmRegisterNonZero(ZmmRegisters[i].Low.High);
+        if(isXmmRegisterNonZero(ZmmRegisters[i].High.Low)
+                || isXmmRegisterNonZero(ZmmRegisters[i].High.High))
+            return 2; // AVX-512 states are nonzero
+    }
+    return avxHigh ? 1 : 0;
+}
+
+static bool detectAVX512Used(const REGISTERCONTEXT_AVX512* context)
+{
+    for(int i = 0; i < 8; i++)
+    {
+        if(context->Opmask[i] != 0)
+            return true; // AVX-512 states are nonzero (opmask)
+    }
+#if defined(_WIN64) || defined(__x86_64__)
+    for(int i = 16; i <= 31; i++)
+    {
+        if(isZmmRegisterNonZero(context->ZmmRegisters[i]))
+            return true; // AVX-512 states are nonzero (ZMM16-ZMM31)
+    }
+#endif //defined(_WIN64) || defined(__x86_64__)
+    return false;
+}
+
+void RegistersView::onXMMSizeAutoClicked()
+{
+    mXMMModeAuto = !mXMMModeAuto;
+    SIMDXMMSizeAuto->setChecked(!mXMMModeAuto);
+    mXMMMode = mXMMModeAuto ? detectXMMMode(mRegDumpStruct.regcontext.ZmmRegisters) : (mXMMModeYMMOnly ? 1 : 2);
+    emit refresh();
+}
+
+void RegistersView::onAlwaysShowAVX512Clicked()
+{
+    mAlwaysShowAVX512Registers = !mAlwaysShowAVX512Registers;
+    if(mAlwaysShowAVX512Registers && !isAVX512Supported())
+    {
+#ifdef X64DBG
+        GuiAddLogMessage(tr("AVX-512 isn't supported on this computer.\n").toUtf8().constData());
+#endif
+    }
+    SIMDAlwaysShowAVX512->setChecked(mAlwaysShowAVX512Registers);
+    autoUpdateXMMModesAndRefresh();
+}
+
+void RegistersView::onFpuMode()
+{
+    mFpuMode = (char)(dynamic_cast<QAction*>(sender())->data().toInt());
+    InitMappings();
+    emit refresh();
+}
+
+void RegistersView::onCopyToClipboardAction()
+{
+    Bridge::CopyToClipboard(GetRegStringValueFromValue(mSelected, registerValue(&mRegDumpStruct, mSelected)));
+}
+
+void RegistersView::onCopyFloatingPointToClipboardAction()
+{
+    Bridge::CopyToClipboard(ToLongDoubleString(((X87FPUREGISTER*) registerValue(&mRegDumpStruct, mSelected))->data));
+}
+
+void RegistersView::onCopySymbolToClipboardAction()
+{
+    if(mLABELDISPLAY.contains(mSelected))
+    {
+        QString symbol = getRegisterLabel(mSelected);
+        if(symbol != "")
+            Bridge::CopyToClipboard(symbol);
+    }
 }
 
 void RegistersView::onCopyAllAction()
@@ -2908,7 +2798,7 @@ void RegistersView::onCopyAllAction()
     appendRegister(text, REGISTER_NAME::CSP, "RSP : ", "ESP : ");
     appendRegister(text, REGISTER_NAME::CSI, "RSI : ", "ESI : ");
     appendRegister(text, REGISTER_NAME::CDI, "RDI : ", "EDI : ");
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
     appendRegister(text, REGISTER_NAME::R8, "R8  : ", "R8  : ");
     appendRegister(text, REGISTER_NAME::R9, "R9  : ", "R9  : ");
     appendRegister(text, REGISTER_NAME::R10, "R10 : ", "R10 : ");
@@ -2939,14 +2829,39 @@ void RegistersView::onCopyAllAction()
     appendRegister(text, REGISTER_NAME::SS, "SS : ", "SS : ");
     if(mShowFpu)
     {
-        appendRegister(text, REGISTER_NAME::x87r0, "x87r0 : ", "x87r0 : ");
-        appendRegister(text, REGISTER_NAME::x87r1, "x87r1 : ", "x87r1 : ");
-        appendRegister(text, REGISTER_NAME::x87r2, "x87r2 : ", "x87r2 : ");
-        appendRegister(text, REGISTER_NAME::x87r3, "x87r3 : ", "x87r3 : ");
-        appendRegister(text, REGISTER_NAME::x87r4, "x87r4 : ", "x87r4 : ");
-        appendRegister(text, REGISTER_NAME::x87r5, "x87r5 : ", "x87r5 : ");
-        appendRegister(text, REGISTER_NAME::x87r6, "x87r6 : ", "x87r6 : ");
-        appendRegister(text, REGISTER_NAME::x87r7, "x87r7 : ", "x87r7 : ");
+        switch(mFpuMode)
+        {
+        case 0:
+            appendRegister(text, REGISTER_NAME::x87st0, "ST(0) : ", "ST(0) : ");
+            appendRegister(text, REGISTER_NAME::x87st1, "ST(1) : ", "ST(1) : ");
+            appendRegister(text, REGISTER_NAME::x87st2, "ST(2) : ", "ST(2) : ");
+            appendRegister(text, REGISTER_NAME::x87st3, "ST(3) : ", "ST(3) : ");
+            appendRegister(text, REGISTER_NAME::x87st4, "ST(4) : ", "ST(4) : ");
+            appendRegister(text, REGISTER_NAME::x87st5, "ST(5) : ", "ST(5) : ");
+            appendRegister(text, REGISTER_NAME::x87st6, "ST(6) : ", "ST(6) : ");
+            appendRegister(text, REGISTER_NAME::x87st7, "ST(7) : ", "ST(7) : ");
+            break;
+        case 1:
+            appendRegister(text, REGISTER_NAME::x87r0, "x87r0 : ", "x87r0 : ");
+            appendRegister(text, REGISTER_NAME::x87r1, "x87r1 : ", "x87r1 : ");
+            appendRegister(text, REGISTER_NAME::x87r2, "x87r2 : ", "x87r2 : ");
+            appendRegister(text, REGISTER_NAME::x87r3, "x87r3 : ", "x87r3 : ");
+            appendRegister(text, REGISTER_NAME::x87r4, "x87r4 : ", "x87r4 : ");
+            appendRegister(text, REGISTER_NAME::x87r5, "x87r5 : ", "x87r5 : ");
+            appendRegister(text, REGISTER_NAME::x87r6, "x87r6 : ", "x87r6 : ");
+            appendRegister(text, REGISTER_NAME::x87r7, "x87r7 : ", "x87r7 : ");
+            break;
+        case 2:
+            appendRegister(text, REGISTER_NAME::MM0, "MM0 : ", "MM0 : ");
+            appendRegister(text, REGISTER_NAME::MM1, "MM1 : ", "MM1 : ");
+            appendRegister(text, REGISTER_NAME::MM2, "MM2 : ", "MM2 : ");
+            appendRegister(text, REGISTER_NAME::MM3, "MM3 : ", "MM3 : ");
+            appendRegister(text, REGISTER_NAME::MM4, "MM4 : ", "MM4 : ");
+            appendRegister(text, REGISTER_NAME::MM5, "MM5 : ", "MM5 : ");
+            appendRegister(text, REGISTER_NAME::MM6, "MM6 : ", "MM6 : ");
+            appendRegister(text, REGISTER_NAME::MM7, "MM7 : ", "MM7 : ");
+            break;
+        }
         appendRegister(text, REGISTER_NAME::x87TagWord, "x87TagWord : ", "x87TagWord : ");
         appendRegister(text, REGISTER_NAME::x87ControlWord, "x87ControlWord : ", "x87ControlWord : ");
         appendRegister(text, REGISTER_NAME::x87StatusWord, "x87StatusWord : ", "x87StatusWord : ");
@@ -2997,14 +2912,6 @@ void RegistersView::onCopyAllAction()
         appendRegister(text, REGISTER_NAME::MxCsr_DE, "MxCsr_DE : ", "MxCsr_DE : ");
         appendRegister(text, REGISTER_NAME::MxCsr_IE, "MxCsr_IE : ", "MxCsr_IE : ");
         appendRegister(text, REGISTER_NAME::MxCsr_RC, "MxCsr_RC : ", "MxCsr_RC : ");
-        appendRegister(text, REGISTER_NAME::MM0, "MM0 : ", "MM0 : ");
-        appendRegister(text, REGISTER_NAME::MM1, "MM1 : ", "MM1 : ");
-        appendRegister(text, REGISTER_NAME::MM2, "MM2 : ", "MM2 : ");
-        appendRegister(text, REGISTER_NAME::MM3, "MM3 : ", "MM3 : ");
-        appendRegister(text, REGISTER_NAME::MM4, "MM4 : ", "MM4 : ");
-        appendRegister(text, REGISTER_NAME::MM5, "MM5 : ", "MM5 : ");
-        appendRegister(text, REGISTER_NAME::MM6, "MM6 : ", "MM6 : ");
-        appendRegister(text, REGISTER_NAME::MM7, "MM7 : ", "MM7 : ");
         appendRegister(text, REGISTER_NAME::XMM0, "XMM0  : ", "XMM0  : ");
         appendRegister(text, REGISTER_NAME::XMM1, "XMM1  : ", "XMM1  : ");
         appendRegister(text, REGISTER_NAME::XMM2, "XMM2  : ", "XMM2  : ");
@@ -3013,7 +2920,7 @@ void RegistersView::onCopyAllAction()
         appendRegister(text, REGISTER_NAME::XMM5, "XMM5  : ", "XMM5  : ");
         appendRegister(text, REGISTER_NAME::XMM6, "XMM6  : ", "XMM6  : ");
         appendRegister(text, REGISTER_NAME::XMM7, "XMM7  : ", "XMM7  : ");
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
         appendRegister(text, REGISTER_NAME::XMM8, "XMM8  : ", "XMM8  : ");
         appendRegister(text, REGISTER_NAME::XMM9, "XMM9  : ", "XMM9  : ");
         appendRegister(text, REGISTER_NAME::XMM10, "XMM10 : ", "XMM10 : ");
@@ -3022,25 +2929,37 @@ void RegistersView::onCopyAllAction()
         appendRegister(text, REGISTER_NAME::XMM13, "XMM13 : ", "XMM13 : ");
         appendRegister(text, REGISTER_NAME::XMM14, "XMM14 : ", "XMM14 : ");
         appendRegister(text, REGISTER_NAME::XMM15, "XMM15 : ", "XMM15 : ");
+        appendRegister(text, REGISTER_NAME::XMM16, "XMM16 : ", "XMM16 : ");
+        if(mAVX512RegistersShown)
+        {
+            appendRegister(text, REGISTER_NAME::XMM17, "XMM17 : ", "XMM17 : ");
+            appendRegister(text, REGISTER_NAME::XMM18, "XMM18 : ", "XMM18 : ");
+            appendRegister(text, REGISTER_NAME::XMM19, "XMM19 : ", "XMM19 : ");
+            appendRegister(text, REGISTER_NAME::XMM20, "XMM20 : ", "XMM20 : ");
+            appendRegister(text, REGISTER_NAME::XMM21, "XMM21 : ", "XMM21 : ");
+            appendRegister(text, REGISTER_NAME::XMM22, "XMM22 : ", "XMM22 : ");
+            appendRegister(text, REGISTER_NAME::XMM23, "XMM23 : ", "XMM23 : ");
+            appendRegister(text, REGISTER_NAME::XMM24, "XMM24 : ", "XMM24 : ");
+            appendRegister(text, REGISTER_NAME::XMM25, "XMM25 : ", "XMM25 : ");
+            appendRegister(text, REGISTER_NAME::XMM26, "XMM26 : ", "XMM26 : ");
+            appendRegister(text, REGISTER_NAME::XMM27, "XMM27 : ", "XMM27 : ");
+            appendRegister(text, REGISTER_NAME::XMM28, "XMM28 : ", "XMM28 : ");
+            appendRegister(text, REGISTER_NAME::XMM29, "XMM29 : ", "XMM29 : ");
+            appendRegister(text, REGISTER_NAME::XMM30, "XMM30 : ", "XMM30 : ");
+            appendRegister(text, REGISTER_NAME::XMM31, "XMM31 : ", "XMM31 : ");
+        }
 #endif
-        appendRegister(text, REGISTER_NAME::YMM0, "YMM0  : ", "YMM0  : ");
-        appendRegister(text, REGISTER_NAME::YMM1, "YMM1  : ", "YMM1  : ");
-        appendRegister(text, REGISTER_NAME::YMM2, "YMM2  : ", "YMM2  : ");
-        appendRegister(text, REGISTER_NAME::YMM3, "YMM3  : ", "YMM3  : ");
-        appendRegister(text, REGISTER_NAME::YMM4, "YMM4  : ", "YMM4  : ");
-        appendRegister(text, REGISTER_NAME::YMM5, "YMM5  : ", "YMM5  : ");
-        appendRegister(text, REGISTER_NAME::YMM6, "YMM6  : ", "YMM6  : ");
-        appendRegister(text, REGISTER_NAME::YMM7, "YMM7  : ", "YMM7  : ");
-#ifdef _WIN64
-        appendRegister(text, REGISTER_NAME::YMM8, "YMM8  : ", "YMM8  : ");
-        appendRegister(text, REGISTER_NAME::YMM9, "YMM9  : ", "YMM9  : ");
-        appendRegister(text, REGISTER_NAME::YMM10, "YMM10 : ", "YMM10 : ");
-        appendRegister(text, REGISTER_NAME::YMM11, "YMM11 : ", "YMM11 : ");
-        appendRegister(text, REGISTER_NAME::YMM12, "YMM12 : ", "YMM12 : ");
-        appendRegister(text, REGISTER_NAME::YMM13, "YMM13 : ", "YMM13 : ");
-        appendRegister(text, REGISTER_NAME::YMM14, "YMM14 : ", "YMM14 : ");
-        appendRegister(text, REGISTER_NAME::YMM15, "YMM15 : ", "YMM15 : ");
-#endif
+        if(mAVX512RegistersShown)
+        {
+            appendRegister(text, REGISTER_NAME::K0, "K0  : ", "K0  : ");
+            appendRegister(text, REGISTER_NAME::K1, "K1  : ", "K1  : ");
+            appendRegister(text, REGISTER_NAME::K2, "K2  : ", "K2  : ");
+            appendRegister(text, REGISTER_NAME::K3, "K3  : ", "K3  : ");
+            appendRegister(text, REGISTER_NAME::K4, "K4  : ", "K4  : ");
+            appendRegister(text, REGISTER_NAME::K5, "K5  : ", "K5  : ");
+            appendRegister(text, REGISTER_NAME::K6, "K6  : ", "K6  : ");
+            appendRegister(text, REGISTER_NAME::K7, "K7  : ", "K7  : ");
+        }
     }
     appendRegister(text, REGISTER_NAME::DR0, "DR0 : ", "DR0 : ");
     appendRegister(text, REGISTER_NAME::DR1, "DR1 : ", "DR1 : ");
@@ -3049,278 +2968,32 @@ void RegistersView::onCopyAllAction()
     appendRegister(text, REGISTER_NAME::DR6, "DR6 : ", "DR6 : ");
     appendRegister(text, REGISTER_NAME::DR7, "DR7 : ", "DR7 : ");
 
-    auto clipboard = QApplication::clipboard();
-    clipboard->setText(text);
-}
-
-void RegistersView::onFollowInDisassembly()
-{
-    if(mCANSTOREADDRESS.contains(mSelected))
-    {
-        QString addr = QString("%1").arg((* ((duint*) registerValue(&wRegDumpStruct, mSelected))), mRegisterPlaces[mSelected].valuesize, 16, QChar('0')).toUpper();
-        if(DbgMemIsValidReadPtr((* ((duint*) registerValue(&wRegDumpStruct, mSelected)))))
-            DbgCmdExec(QString().sprintf("disasm \"%s\"", addr.toUtf8().constData()).toUtf8().constData());
-    }
-}
-
-void RegistersView::onFollowInDump()
-{
-    if(mCANSTOREADDRESS.contains(mSelected))
-    {
-        QString addr = QString("%1").arg((* ((duint*) registerValue(&wRegDumpStruct, mSelected))), mRegisterPlaces[mSelected].valuesize, 16, QChar('0')).toUpper();
-        if(DbgMemIsValidReadPtr((* ((duint*) registerValue(&wRegDumpStruct, mSelected)))))
-            DbgCmdExec(QString().sprintf("dump \"%s\"", addr.toUtf8().constData()).toUtf8().constData());
-    }
-}
-
-void RegistersView::onFollowInDumpN()
-{
-    if(mCANSTOREADDRESS.contains(mSelected))
-    {
-        QString addr = QString("%1").arg((* ((duint*) registerValue(&wRegDumpStruct, mSelected))), mRegisterPlaces[mSelected].valuesize, 16, QChar('0')).toUpper();
-        if(DbgMemIsValidReadPtr((* ((duint*) registerValue(&wRegDumpStruct, mSelected)))))
-        {
-            QAction* action = qobject_cast<QAction*>(sender());
-            int numDump = action->data().toInt();
-            DbgCmdExec(QString("dump %1, .%2").arg(addr).arg(numDump).toUtf8().constData());
-        }
-    }
-}
-
-void RegistersView::onFollowInStack()
-{
-    if(mCANSTOREADDRESS.contains(mSelected))
-    {
-        QString addr = QString("%1").arg((* ((duint*) registerValue(&wRegDumpStruct, mSelected))), mRegisterPlaces[mSelected].valuesize, 16, QChar('0')).toUpper();
-        if(DbgMemIsValidReadPtr((* ((duint*) registerValue(&wRegDumpStruct, mSelected)))))
-            DbgCmdExec(QString().sprintf("sdump \"%s\"", addr.toUtf8().constData()).toUtf8().constData());
-    }
-}
-
-void RegistersView::onFollowInMemoryMap()
-{
-    if(mCANSTOREADDRESS.contains(mSelected))
-    {
-        QString addr = QString("%1").arg((* ((duint*) registerValue(&wRegDumpStruct, mSelected))), mRegisterPlaces[mSelected].valuesize, 16, QChar('0')).toUpper();
-        if(DbgMemIsValidReadPtr((* ((duint*) registerValue(&wRegDumpStruct, mSelected)))))
-            DbgCmdExec(QString().sprintf("memmapdump \"%s\"", addr.toUtf8().constData()).toUtf8().constData());
-    }
-}
-
-void RegistersView::onChangeFPUViewAction()
-{
-    if(mShowFpu == true)
-        ShowFPU(false);
-    else
-        ShowFPU(true);
-}
-
-void RegistersView::displayCustomContextMenuSlot(QPoint pos)
-{
-    if(!DbgIsDebugging())
-        return;
-    QMenu wMenu(this);
-    QMenu* followInDumpNMenu = nullptr;
-    const QAction* selectedAction = nullptr;
-    switch(wSIMDRegDispMode)
-    {
-    case SIMD_REG_DISP_HEX:
-        selectedAction = SIMDHex;
-        break;
-    case SIMD_REG_DISP_FLOAT:
-        selectedAction = SIMDFloat;
-        break;
-    case SIMD_REG_DISP_DOUBLE:
-        selectedAction = SIMDDouble;
-        break;
-    case SIMD_REG_DISP_WORD_SIGNED:
-        selectedAction = SIMDSWord;
-        break;
-    case SIMD_REG_DISP_WORD_UNSIGNED:
-        selectedAction = SIMDUWord;
-        break;
-    case SIMD_REG_DISP_WORD_HEX:
-        selectedAction = SIMDHWord;
-        break;
-    case SIMD_REG_DISP_DWORD_SIGNED:
-        selectedAction = SIMDSDWord;
-        break;
-    case SIMD_REG_DISP_DWORD_UNSIGNED:
-        selectedAction = SIMDUDWord;
-        break;
-    case SIMD_REG_DISP_DWORD_HEX:
-        selectedAction = SIMDHDWord;
-        break;
-    case SIMD_REG_DISP_QWORD_SIGNED:
-        selectedAction = SIMDSQWord;
-        break;
-    case SIMD_REG_DISP_QWORD_UNSIGNED:
-        selectedAction = SIMDUQWord;
-        break;
-    case SIMD_REG_DISP_QWORD_HEX:
-        selectedAction = SIMDHQWord;
-        break;
-    }
-    SIMDHex->setChecked(SIMDHex == selectedAction);
-    SIMDFloat->setChecked(SIMDFloat == selectedAction);
-    SIMDDouble->setChecked(SIMDDouble == selectedAction);
-    SIMDSWord->setChecked(SIMDSWord == selectedAction);
-    SIMDUWord->setChecked(SIMDUWord == selectedAction);
-    SIMDHWord->setChecked(SIMDHWord == selectedAction);
-    SIMDSDWord->setChecked(SIMDSDWord == selectedAction);
-    SIMDUDWord->setChecked(SIMDUDWord == selectedAction);
-    SIMDHDWord->setChecked(SIMDHDWord == selectedAction);
-    SIMDSQWord->setChecked(SIMDSQWord == selectedAction);
-    SIMDUQWord->setChecked(SIMDUQWord == selectedAction);
-    SIMDHQWord->setChecked(SIMDHQWord == selectedAction);
-
-    if(mSelected != UNKNOWN)
-    {
-        if(mMODIFYDISPLAY.contains(mSelected))
-        {
-            wMenu.addAction(wCM_Modify);
-        }
-
-        if(mCANSTOREADDRESS.contains(mSelected))
-        {
-            duint addr = (* ((duint*) registerValue(&wRegDumpStruct, mSelected)));
-            if(DbgMemIsValidReadPtr(addr))
-            {
-                wMenu.addAction(wCM_FollowInDump);
-                followInDumpNMenu = new QMenu(tr("Follow in &Dump"), &wMenu);
-                CreateDumpNMenu(followInDumpNMenu);
-                wMenu.addMenu(followInDumpNMenu);
-                wMenu.addAction(wCM_FollowInDisassembly);
-                wMenu.addAction(wCM_FollowInMemoryMap);
-                duint size = 0;
-                duint base = DbgMemFindBaseAddr(DbgValFromString("csp"), &size);
-                if(addr >= base && addr < base + size)
-                    wMenu.addAction(wCM_FollowInStack);
-            }
-        }
-
-        wMenu.addAction(wCM_CopyToClipboard);
-        wMenu.addAction(wCM_CopyAll);
-        if(mLABELDISPLAY.contains(mSelected))
-        {
-            QString symbol = getRegisterLabel(mSelected);
-            if(symbol != "")
-                wMenu.addAction(wCM_CopySymbolToClipboard);
-        }
-
-        if((mGPR.contains(mSelected) && mSelected != REGISTER_NAME::EFLAGS) || mSEGMENTREGISTER.contains(mSelected) || mFPUMMX.contains(mSelected) || mFPUXMM.contains(mSelected) || mFPUYMM.contains(mSelected))
-        {
-            wMenu.addAction(wCM_Highlight);
-        }
-
-        if(mUNDODISPLAY.contains(mSelected) && CompareRegisters(mSelected, &wRegDumpStruct, &wCipRegDumpStruct) != 0)
-        {
-            wMenu.addAction(wCM_Undo);
-        }
-
-        if(mSETONEZEROTOGGLE.contains(mSelected))
-        {
-            if((* ((duint*) registerValue(&wRegDumpStruct, mSelected))) >= 1)
-                wMenu.addAction(wCM_Zero);
-            if((* ((duint*) registerValue(&wRegDumpStruct, mSelected))) == 0)
-                wMenu.addAction(wCM_SetToOne);
-        }
-
-        if(mBOOLDISPLAY.contains(mSelected))
-        {
-            wMenu.addAction(wCM_ToggleValue);
-        }
-
-        if(mFPUx87_80BITSDISPLAY.contains(mSelected))
-        {
-            wMenu.addAction(wCM_Incrementx87Stack);
-            wMenu.addAction(wCM_Decrementx87Stack);
-        }
-
-        if(mINCREMENTDECREMET.contains(mSelected))
-        {
-            wMenu.addAction(wCM_Increment);
-            wMenu.addAction(wCM_Decrement);
-            wMenu.addAction(wCM_IncrementPtrSize);
-            wMenu.addAction(wCM_DecrementPtrSize);
-        }
-
-        if(mGPR.contains(mSelected) || mSelected == CIP)
-        {
-            wMenu.addAction(wCM_Push);
-            wMenu.addAction(wCM_Pop);
-        }
-
-        if(mFPUMMX.contains(mSelected) || mFPUXMM.contains(mSelected) || mFPUYMM.contains(mSelected))
-        {
-            wMenu.addMenu(mSwitchSIMDDispMode);
-        }
-
-        wMenu.exec(this->mapToGlobal(pos));
-    }
-    else
-    {
-        wMenu.addSeparator();
-        wMenu.addAction(wCM_ChangeFPUView);
-        wMenu.addAction(wCM_CopyAll);
-        wMenu.addMenu(mSwitchSIMDDispMode);
-        wMenu.addSeparator();
-        QAction* wHwbpCsp = wMenu.addAction(DIcon("breakpoint.png"), tr("Set Hardware Breakpoint on %1").arg(ArchValue("ESP", "RSP")));
-        QAction* wAction = wMenu.exec(this->mapToGlobal(pos));
-
-        if(wAction == wHwbpCsp)
-            DbgCmdExec("bphws csp,rw");
-    }
-}
-
-void RegistersView::setRegister(REGISTER_NAME reg, duint value)
-{
-    // is register-id known?
-    if(mRegisterMapping.contains(reg))
-    {
-        // map "cax" to "eax" or "rax"
-        QString wRegName = mRegisterMapping.constFind(reg).value();
-
-        // flags need to '_' infront
-        if(mFlags.contains(reg))
-            wRegName = "_" + wRegName;
-
-        // we change the value (so highlight it)
-        mRegisterUpdates.insert(reg);
-        // tell everything the compiler
-        if(mFPU.contains(reg))
-            wRegName = "_" + wRegName;
-
-        DbgValToString(wRegName.toUtf8().constData(), value);
-
-        // force repaint
-        emit refresh();
-    }
+    Bridge::CopyToClipboard(text);
 }
 
 void RegistersView::debugStateChangedSlot(DBGSTATE state)
 {
-    if(state == stopped)
-    {
-        updateRegistersSlot();
-    }
+    Q_UNUSED(state);
 }
 
 void RegistersView::reload()
 {
-    this->viewport()->update();
+    if(mCanvas)
+        mCanvas->update();
+    else
+        viewport()->update();
 }
 
-SIZE_T RegistersView::GetSizeRegister(const REGISTER_NAME reg_name)
+size_t RegistersView::GetSizeRegister(const REGISTER_NAME reg_name)
 {
-    SIZE_T size;
+    size_t size;
 
     if(mUINTDISPLAY.contains(reg_name))
         size = sizeof(duint);
     else if(mUSHORTDISPLAY.contains(reg_name) || mFIELDVALUE.contains(reg_name))
         size = sizeof(unsigned short);
     else if(mDWORDDISPLAY.contains(reg_name))
-        size = sizeof(DWORD);
+        size = sizeof(uint32_t);
     else if(mBOOLDISPLAY.contains(reg_name))
         size = sizeof(bool);
     else if(mFPUx87_80BITSDISPLAY.contains(reg_name))
@@ -3328,32 +3001,51 @@ SIZE_T RegistersView::GetSizeRegister(const REGISTER_NAME reg_name)
     else if(mFPUMMX.contains(reg_name))
         size = 8;
     else if(mFPUXMM.contains(reg_name))
-        size = 16;
-    else if(mFPUYMM.contains(reg_name))
-        size = 32;
+    {
+        switch(mXMMMode)
+        {
+        case 0:
+        default:
+            size = 16;
+            break;
+        case 1:
+            size = 32;
+            break;
+        case 2:
+            size = 64;
+            break;
+        }
+    }
+#ifdef X64DBG
     else if(reg_name == LastError)
         size = sizeof(DWORD);
     else if(reg_name == LastStatus)
         size = sizeof(NTSTATUS);
+#endif
+    else if(mFPUOpmask.contains(reg_name))
+        size = 8;
     else
         size = 0;
 
     return size;
 }
 
-int RegistersView::CompareRegisters(const REGISTER_NAME reg_name, REGDUMP* regdump1, REGDUMP* regdump2)
+int RegistersView::CompareRegisters(const REGISTER_NAME reg_name, REGDUMP_EXTENDED* regdump)
 {
-    SIZE_T size = GetSizeRegister(reg_name);
-    char* reg1_data = registerValue(regdump1, reg_name);
-    char* reg2_data = registerValue(regdump2, reg_name);
-
+    size_t size = GetSizeRegister(reg_name);
     if(size != 0)
+    {
+        char* reg1_data = registerValue(regdump, reg_name);
+        char* reg2_data = registerValue(&mCipRegDumpStruct, reg_name);
         return memcmp(reg1_data, reg2_data, size);
-
-    return -1;
+    }
+    else
+    {
+        return -1;
+    }
 }
 
-char* RegistersView::registerValue(const REGDUMP* regd, const REGISTER_NAME reg)
+char* RegistersView::registerValue(const REGDUMP_EXTENDED* regd, const REGISTER_NAME reg)
 {
     static int null_value = 0;
     // this is probably the most efficient general method to access the values of the struct
@@ -3382,7 +3074,7 @@ char* RegistersView::registerValue(const REGDUMP* regd, const REGISTER_NAME reg)
         return (char*) &regd->regcontext.cip;
     case EFLAGS:
         return (char*) &regd->regcontext.eflags;
-#ifdef _WIN64
+#if defined(_WIN64) || defined(__x86_64__)
     case R8:
         return (char*) &regd->regcontext.r8;
     case R9:
@@ -3434,10 +3126,12 @@ char* RegistersView::registerValue(const REGDUMP* regd, const REGISTER_NAME reg)
     case SS:
         return (char*) &regd->regcontext.ss;
 
+#ifdef X64DBG
     case LastError:
         return (char*) &regd->lastError;
     case LastStatus:
         return (char*) &regd->lastStatus;
+#endif
 
     case DR0:
         return (char*) &regd->regcontext.dr0;
@@ -3452,39 +3146,48 @@ char* RegistersView::registerValue(const REGDUMP* regd, const REGISTER_NAME reg)
     case DR7:
         return (char*) &regd->regcontext.dr7;
 
-    case MM0:
-        return (char*) &regd->mmx[0];
-    case MM1:
-        return (char*) &regd->mmx[1];
-    case MM2:
-        return (char*) &regd->mmx[2];
-    case MM3:
-        return (char*) &regd->mmx[3];
-    case MM4:
-        return (char*) &regd->mmx[4];
-    case MM5:
-        return (char*) &regd->mmx[5];
-    case MM6:
-        return (char*) &regd->mmx[6];
-    case MM7:
-        return (char*) &regd->mmx[7];
-
+    // MMX values are the same as x87 FPU
     case x87r0:
+    case MM0:
         return (char*) &regd->x87FPURegisters[0];
     case x87r1:
+    case MM1:
         return (char*) &regd->x87FPURegisters[1];
     case x87r2:
+    case MM2:
         return (char*) &regd->x87FPURegisters[2];
     case x87r3:
+    case MM3:
         return (char*) &regd->x87FPURegisters[3];
     case x87r4:
+    case MM4:
         return (char*) &regd->x87FPURegisters[4];
     case x87r5:
+    case MM5:
         return (char*) &regd->x87FPURegisters[5];
     case x87r6:
+    case MM6:
         return (char*) &regd->x87FPURegisters[6];
     case x87r7:
+    case MM7:
         return (char*) &regd->x87FPURegisters[7];
+
+    case x87st0:
+        return (char*) &regd->x87FPURegisters[regd->x87StatusWordFields.TOP & 7];
+    case x87st1:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 1) & 7];
+    case x87st2:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 2) & 7];
+    case x87st3:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 3) & 7];
+    case x87st4:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 4) & 7];
+    case x87st5:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 5) & 7];
+    case x87st6:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 6) & 7];
+    case x87st7:
+        return (char*) &regd->x87FPURegisters[(regd->x87StatusWordFields.TOP + 7) & 7];
 
     case x87TagWord:
         return (char*) &regd->regcontext.x87fpu.TagWord;
@@ -3595,85 +3298,102 @@ char* RegistersView::registerValue(const REGDUMP* regd, const REGISTER_NAME reg)
         return (char*) &regd->MxCsrFields.RC;
 
     case XMM0:
-        return (char*) &regd->regcontext.XmmRegisters[0];
+        return (char*) &regd->regcontext.ZmmRegisters[0];
     case XMM1:
-        return (char*) &regd->regcontext.XmmRegisters[1];
+        return (char*) &regd->regcontext.ZmmRegisters[1];
     case XMM2:
-        return (char*) &regd->regcontext.XmmRegisters[2];
+        return (char*) &regd->regcontext.ZmmRegisters[2];
     case XMM3:
-        return (char*) &regd->regcontext.XmmRegisters[3];
+        return (char*) &regd->regcontext.ZmmRegisters[3];
     case XMM4:
-        return (char*) &regd->regcontext.XmmRegisters[4];
+        return (char*) &regd->regcontext.ZmmRegisters[4];
     case XMM5:
-        return (char*) &regd->regcontext.XmmRegisters[5];
+        return (char*) &regd->regcontext.ZmmRegisters[5];
     case XMM6:
-        return (char*) &regd->regcontext.XmmRegisters[6];
+        return (char*) &regd->regcontext.ZmmRegisters[6];
     case XMM7:
-        return (char*) &regd->regcontext.XmmRegisters[7];
-#ifdef _WIN64
+        return (char*) &regd->regcontext.ZmmRegisters[7];
+#if defined(_WIN64) || defined(__x86_64__)
     case XMM8:
-        return (char*) &regd->regcontext.XmmRegisters[8];
+        return (char*) &regd->regcontext.ZmmRegisters[8];
     case XMM9:
-        return (char*) &regd->regcontext.XmmRegisters[9];
+        return (char*) &regd->regcontext.ZmmRegisters[9];
     case XMM10:
-        return (char*) &regd->regcontext.XmmRegisters[10];
+        return (char*) &regd->regcontext.ZmmRegisters[10];
     case XMM11:
-        return (char*) &regd->regcontext.XmmRegisters[11];
+        return (char*) &regd->regcontext.ZmmRegisters[11];
     case XMM12:
-        return (char*) &regd->regcontext.XmmRegisters[12];
+        return (char*) &regd->regcontext.ZmmRegisters[12];
     case XMM13:
-        return (char*) &regd->regcontext.XmmRegisters[13];
+        return (char*) &regd->regcontext.ZmmRegisters[13];
     case XMM14:
-        return (char*) &regd->regcontext.XmmRegisters[14];
+        return (char*) &regd->regcontext.ZmmRegisters[14];
     case XMM15:
-        return (char*) &regd->regcontext.XmmRegisters[15];
-#endif //_WIN64
-
-    case YMM0:
-        return (char*) &regd->regcontext.YmmRegisters[0];
-    case YMM1:
-        return (char*) &regd->regcontext.YmmRegisters[1];
-    case YMM2:
-        return (char*) &regd->regcontext.YmmRegisters[2];
-    case YMM3:
-        return (char*) &regd->regcontext.YmmRegisters[3];
-    case YMM4:
-        return (char*) &regd->regcontext.YmmRegisters[4];
-    case YMM5:
-        return (char*) &regd->regcontext.YmmRegisters[5];
-    case YMM6:
-        return (char*) &regd->regcontext.YmmRegisters[6];
-    case YMM7:
-        return (char*) &regd->regcontext.YmmRegisters[7];
-#ifdef _WIN64
-    case YMM8:
-        return (char*) &regd->regcontext.YmmRegisters[8];
-    case YMM9:
-        return (char*) &regd->regcontext.YmmRegisters[9];
-    case YMM10:
-        return (char*) &regd->regcontext.YmmRegisters[10];
-    case YMM11:
-        return (char*) &regd->regcontext.YmmRegisters[11];
-    case YMM12:
-        return (char*) &regd->regcontext.YmmRegisters[12];
-    case YMM13:
-        return (char*) &regd->regcontext.YmmRegisters[13];
-    case YMM14:
-        return (char*) &regd->regcontext.YmmRegisters[14];
-    case YMM15:
-        return (char*) &regd->regcontext.YmmRegisters[15];
-#endif //_WIN64
+        return (char*) &regd->regcontext.ZmmRegisters[15];
+    case XMM16:
+        return (char*) &regd->regcontext.ZmmRegisters[16];
+    case XMM17:
+        return (char*) &regd->regcontext.ZmmRegisters[17];
+    case XMM18:
+        return (char*) &regd->regcontext.ZmmRegisters[18];
+    case XMM19:
+        return (char*) &regd->regcontext.ZmmRegisters[19];
+    case XMM20:
+        return (char*) &regd->regcontext.ZmmRegisters[20];
+    case XMM21:
+        return (char*) &regd->regcontext.ZmmRegisters[21];
+    case XMM22:
+        return (char*) &regd->regcontext.ZmmRegisters[22];
+    case XMM23:
+        return (char*) &regd->regcontext.ZmmRegisters[23];
+    case XMM24:
+        return (char*) &regd->regcontext.ZmmRegisters[24];
+    case XMM25:
+        return (char*) &regd->regcontext.ZmmRegisters[25];
+    case XMM26:
+        return (char*) &regd->regcontext.ZmmRegisters[26];
+    case XMM27:
+        return (char*) &regd->regcontext.ZmmRegisters[27];
+    case XMM28:
+        return (char*) &regd->regcontext.ZmmRegisters[28];
+    case XMM29:
+        return (char*) &regd->regcontext.ZmmRegisters[29];
+    case XMM30:
+        return (char*) &regd->regcontext.ZmmRegisters[30];
+    case XMM31:
+        return (char*) &regd->regcontext.ZmmRegisters[31];
+#endif //defined(_WIN64) || defined(__x86_64__)
+    case K0:
+        return (char*) &regd->regcontext.Opmask[0];
+    case K1:
+        return (char*) &regd->regcontext.Opmask[1];
+    case K2:
+        return (char*) &regd->regcontext.Opmask[2];
+    case K3:
+        return (char*) &regd->regcontext.Opmask[3];
+    case K4:
+        return (char*) &regd->regcontext.Opmask[4];
+    case K5:
+        return (char*) &regd->regcontext.Opmask[5];
+    case K6:
+        return (char*) &regd->regcontext.Opmask[6];
+    case K7:
+        return (char*) &regd->regcontext.Opmask[7];
+    case UNKNOWN:
+    default:
+        break;
     }
 
     return (char*) &null_value;
 }
 
-void RegistersView::setRegisters(REGDUMP* reg)
+void RegistersView::setRegisters(const REGDUMP* reg)
 {
-    // tests if new-register-value == old-register-value holds
-    if(mCip != reg->regcontext.cip) //CIP changed
+    isActive = true;
+    auto converted = expandContext(reg);
+    if(mCip != reg->regcontext.cip)
     {
-        wCipRegDumpStruct = wRegDumpStruct;
+        mCipRegDumpStruct = mRegDumpStruct;
         mRegisterUpdates.clear();
         mCip = reg->regcontext.cip;
     }
@@ -3681,88 +3401,147 @@ void RegistersView::setRegisters(REGDUMP* reg)
     // iterate all ids (CAX, CBX, ...)
     for(auto itr = mRegisterMapping.begin(); itr != mRegisterMapping.end(); itr++)
     {
-        if(CompareRegisters(itr.key(), reg, &wCipRegDumpStruct) != 0)
+        if(CompareRegisters(itr.key(), &converted) != 0)
             mRegisterUpdates.insert(itr.key());
         else if(mRegisterUpdates.contains(itr.key())) //registers are equal
             mRegisterUpdates.remove(itr.key());
     }
 
     // now we can save the values
-    wRegDumpStruct = (*reg);
+    mRegDumpStruct = converted;
 
     if(mCip != reg->regcontext.cip)
-        wCipRegDumpStruct = wRegDumpStruct;
+        mCipRegDumpStruct = mRegDumpStruct;
 
+    autoUpdateXMMModesAndRefresh();
+    accessibilityValueChanged();
+}
+
+void RegistersView::setRegisters(const REGDUMP_AVX512* reg)
+{
+    isActive = true;
+    auto converted = expandContext(reg);
+    if(mCip != reg->regcontext.cip)
+    {
+        mCipRegDumpStruct = mRegDumpStruct;
+        mRegisterUpdates.clear();
+        mCip = reg->regcontext.cip;
+    }
+
+    // iterate all ids (CAX, CBX, ...)
+    for(auto itr = mRegisterMapping.begin(); itr != mRegisterMapping.end(); itr++)
+    {
+        if(CompareRegisters(itr.key(), &converted) != 0)
+            mRegisterUpdates.insert(itr.key());
+        else if(mRegisterUpdates.contains(itr.key())) //registers are equal
+            mRegisterUpdates.remove(itr.key());
+    }
+
+    // now we can save the values
+    mRegDumpStruct = converted;
+
+    if(mCip != reg->regcontext.cip)
+        mCipRegDumpStruct = mRegDumpStruct;
+
+    autoUpdateXMMModesAndRefresh();
+    accessibilityValueChanged();
+}
+
+// Scroll the viewport so that the register will be visible on the screen
+void RegistersView::ensureRegisterVisible(REGISTER_NAME reg)
+{
+    int ySpace = yTopSpacing;
+    if(mVScrollOffset != 0)
+        ySpace = 0;
+    int y = mRowHeight * (mRegisterPlaces[reg].line + mVScrollOffset) + ySpace;
+
+    ensureVisible(0, y);
+}
+
+void RegistersView::autoUpdateXMMModesAndRefresh()
+{
+    mXMMMode = mXMMModeAuto ? detectXMMMode(mRegDumpStruct.regcontext.ZmmRegisters) : (mXMMModeYMMOnly ? 1 : 2);
+
+    bool old_AVX512RegistersShown = mAVX512RegistersShown;
+    if(!mAlwaysShowAVX512Registers)
+    {
+        mAVX512RegistersShown = detectAVX512Used(&mRegDumpStruct.regcontext);
+    }
+    else
+    {
+        mAVX512RegistersShown = true;
+    }
+    if(mAVX512RegistersShown != old_AVX512RegistersShown)
+        InitMappings();
+
+    updateCanvasSize();
     // force repaint
     emit refresh();
 }
 
-void RegistersView::onSIMDHex()
+// Send selection and focus accessibility events
+void RegistersView::accessibilitySelectionChanged()
 {
-    wSIMDRegDispMode = SIMD_REG_DISP_HEX;
-    emit refresh();
+    if(!QAccessible::isActive())
+        return;
+
+    auto accessible = dynamic_cast<AccessibleRegistersView*>(QAccessible::queryAccessibleInterface(this));
+    if(!accessible)
+        return;
+
+    if(mAccessibilityPreviousSelected < REGISTER_NAME::UNKNOWN && mAccessibilityPreviousSelected != mSelected)
+    {
+        if(auto previousItem = accessible->interfaceForRegister(mAccessibilityPreviousSelected))
+        {
+            QAccessibleEvent removeEvent(previousItem, QAccessible::SelectionRemove);
+            QAccessible::updateAccessibility(&removeEvent);
+        }
+    }
+
+    if(mSelected < REGISTER_NAME::UNKNOWN)
+    {
+        if(auto selectedItem = accessible->interfaceForRegister(mSelected))
+        {
+            if(mAccessibilityPreviousSelected != mSelected)
+            {
+                QAccessibleEvent selectionEvent(selectedItem, QAccessible::SelectionAdd);
+                QAccessible::updateAccessibility(&selectionEvent);
+            }
+            if(hasFocus())
+            {
+                QAccessibleEvent focusEvent(selectedItem, QAccessible::Focus);
+                QAccessible::updateAccessibility(&focusEvent);
+            }
+        }
+    }
+    else if(hasFocus())
+    {
+        QAccessibleEvent focusEvent(static_cast<RegistersView*>(this), QAccessible::Focus);
+        QAccessible::updateAccessibility(&focusEvent);
+    }
+    mAccessibilityPreviousSelected = mSelected;
 }
 
-void RegistersView::onSIMDFloat()
+// Send value changed accessibility event
+void RegistersView::accessibilityValueChanged()
 {
-    wSIMDRegDispMode = SIMD_REG_DISP_FLOAT;
-    emit refresh();
-}
+    if(!QAccessible::isActive() || mRegisterUpdates.empty())
+        return;
 
-void RegistersView::onSIMDDouble()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_DOUBLE;
-    emit refresh();
-}
-
-void RegistersView::onSIMDSWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_WORD_SIGNED;
-    emit refresh();
-}
-void RegistersView::onSIMDUWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_WORD_UNSIGNED;
-    emit refresh();
-}
-void RegistersView::onSIMDHWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_WORD_HEX;
-    emit refresh();
-}
-void RegistersView::onSIMDSDWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_DWORD_SIGNED;
-    emit refresh();
-}
-void RegistersView::onSIMDUDWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_DWORD_UNSIGNED;
-    emit refresh();
-}
-void RegistersView::onSIMDHDWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_DWORD_HEX;
-    emit refresh();
-}
-void RegistersView::onSIMDSQWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_QWORD_SIGNED;
-    emit refresh();
-}
-void RegistersView::onSIMDUQWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_QWORD_UNSIGNED;
-    emit refresh();
-}
-void RegistersView::onSIMDHQWord()
-{
-    wSIMDRegDispMode = SIMD_REG_DISP_QWORD_HEX;
-    emit refresh();
-}
-
-void RegistersView::disasmSelectionChangedSlot(dsint va)
-{
-    mHighlightRegs = mParent->getDisasmWidget()->DisassembleAt(va - mParent->getDisasmWidget()->getBase()).regsReferenced;
-    emit refresh();
+    auto accessible = dynamic_cast<AccessibleRegistersView*>(QAccessible::queryAccessibleInterface(this));
+    if(!accessible)
+        return;
+    for(const auto reg : mRegisterUpdates)
+    {
+        if(auto item = accessible->interfaceForRegister(reg))
+        {
+            // Narrator listens for ValueChanged on register list items. The
+            // displayed value is textual (and may include a symbol), so expose
+            // the same string through QAccessible::Value without claiming a
+            // numeric QAccessibleValueInterface.
+            QAccessibleValueChangeEvent valueChangeEvent(
+                item, QVariant(item->text(QAccessible::Value)));
+            QAccessible::updateAccessibility(&valueChangeEvent);
+        }
+    }
 }

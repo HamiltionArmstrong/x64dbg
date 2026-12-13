@@ -6,7 +6,6 @@
 #include <thread>
 #include <tuple>
 #include <type_traits>
-#include <utility>
 
 const size_t TASK_THREAD_DEFAULT_SLEEP_TIME = 100;
 template <typename F, typename... Args>
@@ -16,7 +15,7 @@ protected:
     F fn;
     std::tuple<Args...> args;
     bool active = true;
-    std::thread thread;
+    HANDLE hThread;
     CRITICAL_SECTION access;
     HANDLE wakeupSemaphore;
 
@@ -64,7 +63,7 @@ template<class S1, class S2> struct concat;
 
 template<unsigned... I1, unsigned... I2>
 struct concat<seq<I1...>, seq<I2...>>
-                                   : seq < I1..., (sizeof...(I1) + I2)... > {};
+: seq < I1..., (sizeof...(I1) + I2)... > {};
 
 template<class S1, class S2> using Concat = Invoke<concat<S1, S2>>;
 
@@ -121,7 +120,7 @@ template <typename F, typename... Args> void TaskThread_<F, Args...>::Loop()
         if(this->active)
         {
             apply_from_tuple(this->fn, argLatch);
-            std::this_thread::sleep_for(std::chrono::milliseconds(this->minSleepTimeMs));
+            Sleep((DWORD)this->minSleepTimeMs);
             ++this->execs;
         }
     }
@@ -134,10 +133,11 @@ TaskThread_<F, Args...>::TaskThread_(F fn,
     this->wakeupSemaphore = CreateSemaphoreW(nullptr, 0, 1, nullptr);
     InitializeCriticalSection(&this->access);
 
-    this->thread = std::thread([this]
+    this->hThread = CreateThread(nullptr, 0, [](LPVOID thisPtr) -> DWORD
     {
-        this->Loop();
-    });
+        ((TaskThread_<F, Args...>*)thisPtr)->Loop();
+        return 0;
+    }, this, 0, nullptr);
 }
 
 template <typename F, typename... Args>
@@ -148,7 +148,8 @@ TaskThread_<F, Args...>::~TaskThread_()
     LeaveCriticalSection(&this->access);
     ReleaseSemaphore(this->wakeupSemaphore, 1, nullptr);
 
-    this->thread.join(); //TODO: Microsoft C++ exception: std::system_error on exit
+    WaitForSingleObject(this->hThread, INFINITE);
+    CloseHandle(this->hThread);
 
     DeleteCriticalSection(&this->access);
     CloseHandle(this->wakeupSemaphore);

@@ -6,8 +6,8 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>381</width>
-    <height>514</height>
+    <width>365</width>
+    <height>561</height>
    </rect>
   </property>
   <property name="sizePolicy">
@@ -17,11 +17,11 @@
    </sizepolicy>
   </property>
   <property name="windowTitle">
-   <string>Settings</string>
+   <string>Preferences</string>
   </property>
   <property name="windowIcon">
-   <iconset resource="../../resource.qrc">
-    <normaloff>:/icons/images/settings.png</normaloff>:/icons/images/settings.png</iconset>
+   <iconset theme="settings" resource="../../resource.qrc">
+    <normaloff>:/Default/icons/settings.png</normaloff>:/Default/icons/settings.png</iconset>
   </property>
   <property name="autoFillBackground">
    <bool>true</bool>
@@ -33,107 +33,49 @@
       <bool>true</bool>
      </property>
      <property name="currentIndex">
-      <number>4</number>
+      <number>0</number>
      </property>
      <widget class="QWidget" name="tabEvents">
       <attribute name="title">
        <string>Events</string>
       </attribute>
       <layout class="QGridLayout" name="gridLayout">
-       <item row="1" column="0">
-        <widget class="QCheckBox" name="chkSystemBreakpoint">
-         <property name="text">
-          <string>System Breakpoint*</string>
-         </property>
-         <property name="checked">
-          <bool>false</bool>
-         </property>
-        </widget>
-       </item>
-       <item row="0" column="0">
-        <widget class="QLabel" name="lblBreakOn">
-         <property name="text">
-          <string>Break on:</string>
-         </property>
-        </widget>
-       </item>
-       <item row="1" column="1">
+       <item row="9" column="0">
         <widget class="QCheckBox" name="chkDllLoad">
          <property name="text">
-          <string>DLL Load</string>
-         </property>
-        </widget>
-       </item>
-       <item row="9" column="0">
-        <widget class="QCheckBox" name="chkAttachBreakpoint">
-         <property name="text">
-          <string>Attach Breakpoint</string>
-         </property>
-        </widget>
-       </item>
-       <item row="8" column="0">
-        <widget class="QCheckBox" name="chkDllEntry">
-         <property name="text">
-          <string>DLL Entry</string>
-         </property>
-        </widget>
-       </item>
-       <item row="3" column="0">
-        <widget class="QCheckBox" name="chkEntryBreakpoint">
-         <property name="text">
-          <string>Entry Breakpoint*</string>
-         </property>
-         <property name="checked">
-          <bool>false</bool>
+          <string>User DLL Load</string>
          </property>
         </widget>
        </item>
        <item row="2" column="1">
-        <widget class="QCheckBox" name="chkDllUnload">
+        <widget class="QCheckBox" name="chkThreadStart">
          <property name="text">
-          <string>DLL Unload</string>
+          <string>Thread Create</string>
          </property>
         </widget>
        </item>
-       <item row="2" column="0">
-        <widget class="QCheckBox" name="chkTlsCallbacks">
+       <item row="3" column="0">
+        <widget class="QCheckBox" name="chkExitBreakpoint">
          <property name="text">
-          <string>TLS Callbacks*</string>
-         </property>
-         <property name="checked">
-          <bool>false</bool>
+          <string>Exit Breakpoint*</string>
          </property>
         </widget>
        </item>
-       <item row="8" column="1">
-        <widget class="QCheckBox" name="chkThreadEnd">
+       <item row="4" column="1">
+        <widget class="QCheckBox" name="chkThreadNameSet">
          <property name="text">
-          <string>Thread End</string>
-         </property>
-        </widget>
-       </item>
-       <item row="10" column="0">
-        <widget class="QCheckBox" name="chkThreadEntry">
-         <property name="text">
-          <string>Thread Entry</string>
+          <string>SetThreadName exceptions</string>
          </property>
         </widget>
        </item>
        <item row="9" column="1">
-        <widget class="QCheckBox" name="chkDebugStrings">
+        <widget class="QCheckBox" name="chkDllLoadSystem">
          <property name="text">
-          <string>Debug Strings</string>
+          <string>System DLL Load</string>
          </property>
         </widget>
        </item>
-       <item row="3" column="1">
-        <widget class="QCheckBox" name="chkThreadStart">
-         <property name="text">
-          <string>Thread Start</string>
-         </property>
-        </widget>
-       </item>
-       <item row="11" column="0">
+       <item row="13" column="0">
         <spacer name="verticalSpacer_4">
          <property name="orientation">
           <enum>Qt::Vertical</enum>
@@ -145,6 +87,112 @@
           </size>
          </property>
         </spacer>
+       </item>
+       <item row="1" column="1">
+        <widget class="QCheckBox" name="chkThreadEntry">
+         <property name="text">
+          <string>Thread Entry</string>
+         </property>
+        </widget>
+       </item>
+       <item row="4" column="0">
+        <widget class="QCheckBox" name="chkDebugStrings">
+         <property name="text">
+          <string>Debug Strings</string>
+         </property>
+        </widget>
+       </item>
+       <item row="3" column="1">
+        <widget class="QCheckBox" name="chkThreadEnd">
+         <property name="text">
+          <string>Thread Exit</string>
+         </property>
+        </widget>
+       </item>
+       <item row="5" column="1">
+        <widget class="QCheckBox" name="chkTlsCallbacksSystem">
+         <property name="text">
+          <string>System TLS Callbacks*</string>
+         </property>
+        </widget>
+       </item>
+       <item row="11" column="1">
+        <widget class="QCheckBox" name="chkDllUnloadSystem">
+         <property name="text">
+          <string>System DLL Unload</string>
+         </property>
+        </widget>
+       </item>
+       <item row="0" column="0">
+        <widget class="QLabel" name="lblBreakOn">
+         <property name="text">
+          <string>Break on:</string>
+         </property>
+        </widget>
+       </item>
+       <item row="11" column="0">
+        <widget class="QCheckBox" name="chkDllUnload">
+         <property name="text">
+          <string>User DLL Unload</string>
+         </property>
+        </widget>
+       </item>
+       <item row="5" column="0">
+        <widget class="QCheckBox" name="chkTlsCallbacks">
+         <property name="text">
+          <string>User TLS Callbacks*</string>
+         </property>
+         <property name="checked">
+          <bool>false</bool>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="0">
+        <widget class="QCheckBox" name="chkSystemBreakpoint">
+         <property name="text">
+          <string>System Breakpoint*</string>
+         </property>
+         <property name="checked">
+          <bool>false</bool>
+         </property>
+        </widget>
+       </item>
+       <item row="2" column="0">
+        <widget class="QCheckBox" name="chkEntryBreakpoint">
+         <property name="text">
+          <string>Entry Breakpoint*</string>
+         </property>
+         <property name="checked">
+          <bool>false</bool>
+         </property>
+        </widget>
+       </item>
+       <item row="8" column="1">
+        <widget class="QCheckBox" name="chkDllEntrySystem">
+         <property name="text">
+          <string>System DLL Entry</string>
+         </property>
+        </widget>
+       </item>
+       <item row="8" column="0">
+        <widget class="QCheckBox" name="chkDllEntry">
+         <property name="text">
+          <string>User DLL Entry</string>
+         </property>
+        </widget>
+       </item>
+       <item row="14" column="1">
+        <widget class="QLabel" name="label_2">
+         <property name="layoutDirection">
+          <enum>Qt::LeftToRight</enum>
+         </property>
+         <property name="text">
+          <string>* Requires debuggee restart</string>
+         </property>
+         <property name="alignment">
+          <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+         </property>
+        </widget>
        </item>
       </layout>
      </widget>
@@ -166,22 +214,19 @@
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_4">
        <item>
-        <widget class="QGroupBox" name="groupBox_2">
-         <property name="sizePolicy">
-          <sizepolicy hsizetype="Preferred" vsizetype="Minimum">
-           <horstretch>0</horstretch>
-           <verstretch>0</verstretch>
-          </sizepolicy>
-         </property>
-         <property name="title">
-          <string>Calculation Type</string>
-         </property>
-         <layout class="QVBoxLayout" name="verticalLayout_6">
-          <item>
-           <layout class="QHBoxLayout" name="layoutCalulationType">
-            <property name="sizeConstraint">
-             <enum>QLayout::SetNoConstraint</enum>
-            </property>
+        <layout class="QHBoxLayout" name="horizontalLayout">
+         <item>
+          <widget class="QGroupBox" name="groupBoxCalculationType">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Preferred" vsizetype="Minimum">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
+           <property name="title">
+            <string>Calculation Type</string>
+           </property>
+           <layout class="QHBoxLayout" name="horizontalLayout_4">
             <item>
              <widget class="QRadioButton" name="radioSigned">
               <property name="text">
@@ -200,12 +245,38 @@
              </widget>
             </item>
            </layout>
-          </item>
-         </layout>
-        </widget>
+          </widget>
+         </item>
+         <item>
+          <widget class="QGroupBox" name="groupBoxDebugEngine">
+           <property name="title">
+            <string>Debug Engine*</string>
+           </property>
+           <layout class="QHBoxLayout" name="horizontalLayout_3">
+            <item>
+             <widget class="QRadioButton" name="radioTitanEngine">
+              <property name="text">
+               <string>TitanEngine</string>
+              </property>
+              <property name="checked">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QRadioButton" name="radioGleeBug">
+              <property name="text">
+               <string>GleeBug</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
+        </layout>
        </item>
        <item>
-        <widget class="QGroupBox" name="groupBox">
+        <widget class="QGroupBox" name="groupBoxDefaultBreakpointType">
          <property name="sizePolicy">
           <sizepolicy hsizetype="Preferred" vsizetype="Minimum">
            <horstretch>0</horstretch>
@@ -283,13 +354,6 @@
         </widget>
        </item>
        <item>
-        <widget class="QCheckBox" name="chkTraceRecordEnabledDuringTrace">
-         <property name="text">
-          <string>Enable Trace Record Recording during a Trace</string>
-         </property>
-        </widget>
-       </item>
-       <item>
         <widget class="QCheckBox" name="chkSkipInt3Stepping">
          <property name="text">
           <string>Skip INT3 stepping</string>
@@ -332,7 +396,34 @@
         </widget>
        </item>
        <item>
-        <layout class="QHBoxLayout" name="horizontalLayout_6">
+        <widget class="QCheckBox" name="chkDisableAslr">
+         <property name="text">
+          <string>Disable ASLR</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkDetachOnAttach">
+         <property name="text">
+          <string>Detach from process when attaching to another</string>
+         </property>
+         <property name="toolTip">
+          <string>When enabled, attaching to a new process will detach from the current process instead of terminating it</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkDetachOnExit">
+         <property name="text">
+          <string>Detach from process when exiting debugger</string>
+         </property>
+         <property name="toolTip">
+          <string>When enabled, exiting x64dbg will detach from the current process instead of terminating it</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="horizontalLayoutMaxTraceCount">
          <item>
           <widget class="QLabel" name="lblMaxTraceCount">
            <property name="text">
@@ -374,17 +465,54 @@
         </layout>
        </item>
        <item>
+        <layout class="QHBoxLayout" name="horizontalLayoutAnimateInterval">
+         <item>
+          <widget class="QLabel" name="lblAnimateInterval">
+           <property name="text">
+            <string>Animation per-step interval (ms)</string>
+           </property>
+           <property name="buddy">
+            <cstring>spinAnimateInterval</cstring>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QSpinBox" name="spinAnimateInterval">
+           <property name="toolTip">
+            <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;The debugger sleeps for a certain time in order to keep the interval between animation steps constant as specified in this setting.&lt;/p&gt;&lt;p&gt;If you want to animate as fast as possible set this to 0.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+           </property>
+           <property name="maximum">
+            <number>99999</number>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
         <spacer name="verticalSpacer">
          <property name="orientation">
           <enum>Qt::Vertical</enum>
          </property>
+         <property name="sizeType">
+          <enum>QSizePolicy::MinimumExpanding</enum>
+         </property>
          <property name="sizeHint" stdset="0">
           <size>
            <width>20</width>
-           <height>40</height>
+           <height>0</height>
           </size>
          </property>
         </spacer>
+       </item>
+       <item>
+        <widget class="QLabel" name="label_4">
+         <property name="text">
+          <string>* Requires debugger restart</string>
+         </property>
+         <property name="alignment">
+          <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+         </property>
+        </widget>
        </item>
       </layout>
      </widget>
@@ -394,14 +522,17 @@
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_5">
        <item>
-        <widget class="QLabel" name="lblIgnoredExceptions">
+        <widget class="QLabel" name="lblExceptionFilters">
          <property name="text">
-          <string>Ignored Exceptions:</string>
+          <string>Exception Filters:</string>
+         </property>
+         <property name="buddy">
+          <cstring>listExceptions</cstring>
          </property>
         </widget>
        </item>
        <item>
-        <layout class="QHBoxLayout" name="horizontalLayout_2">
+        <layout class="QHBoxLayout" name="horizontalLayoutExceptions">
          <item>
           <widget class="QListWidget" name="listExceptions">
            <property name="font">
@@ -418,7 +549,7 @@
          <item>
           <layout class="QVBoxLayout" name="layoutExceptionButtons">
            <item>
-            <spacer name="verticalSpacer_6">
+            <spacer name="verticalSpacerExceptionsTop">
              <property name="orientation">
               <enum>Qt::Vertical</enum>
              </property>
@@ -431,9 +562,9 @@
             </spacer>
            </item>
            <item>
-            <widget class="QPushButton" name="btnAddRange">
+            <widget class="QPushButton" name="btnIgnoreRange">
              <property name="text">
-              <string>Add &amp;Range</string>
+              <string>Ignore &amp;Range</string>
              </property>
             </widget>
            </item>
@@ -445,14 +576,99 @@
             </widget>
            </item>
            <item>
-            <widget class="QPushButton" name="btnAddLast">
+            <widget class="QPushButton" name="btnIgnoreLast">
              <property name="text">
-              <string>Add &amp;Last</string>
+              <string>Ignore &amp;Last</string>
              </property>
             </widget>
            </item>
            <item>
-            <spacer name="verticalSpacer_5">
+            <widget class="QPushButton" name="btnIgnoreFirst">
+             <property name="toolTip">
+              <string>Ignore all first-chance exceptions, don't print log, pass them to the debuggee and only break on second-chance exceptions.</string>
+             </property>
+             <property name="text">
+              <string>Ignore First-Chance</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QGroupBox" name="groupBoBreakOn">
+             <property name="sizePolicy">
+              <sizepolicy hsizetype="Preferred" vsizetype="Minimum">
+               <horstretch>0</horstretch>
+               <verstretch>0</verstretch>
+              </sizepolicy>
+             </property>
+             <property name="title">
+              <string>Break On</string>
+             </property>
+             <layout class="QVBoxLayout" name="verticalLayout_3">
+              <item>
+               <widget class="QRadioButton" name="radioFirstChance">
+                <property name="text">
+                 <string>First chance</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QRadioButton" name="radioSecondChance">
+                <property name="text">
+                 <string>Second chance</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QRadioButton" name="radioDoNotBreak">
+                <property name="text">
+                 <string>Do not break</string>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QGroupBox" name="groupBoxLogging">
+             <property name="title">
+              <string>Logging</string>
+             </property>
+             <layout class="QVBoxLayout" name="verticalLayout_6">
+              <item>
+               <widget class="QCheckBox" name="chkLogException">
+                <property name="text">
+                 <string>Log exception</string>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <widget class="QGroupBox" name="groupBoxExceptionHandledBy">
+             <property name="title">
+              <string>Exception handled by</string>
+             </property>
+             <layout class="QVBoxLayout" name="verticalLayout_8">
+              <item>
+               <widget class="QRadioButton" name="radioHandledByDebugger">
+                <property name="text">
+                 <string>Debugger</string>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QRadioButton" name="radioHandledByDebuggee">
+                <property name="text">
+                 <string>Debuggee</string>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </widget>
+           </item>
+           <item>
+            <spacer name="verticalSpacerExceptionsBottom">
              <property name="orientation">
               <enum>Qt::Vertical</enum>
              </property>
@@ -546,11 +762,63 @@
         </widget>
        </item>
        <item>
-        <widget class="QCheckBox" name="chk0xPrefixValues">
+        <widget class="QCheckBox" name="chkNoBranchDisasmPreview">
          <property name="text">
-          <string>0x prefix for values</string>
+          <string>Disable branch disassembly preview</string>
          </property>
         </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkUseRunTrace">
+         <property name="text">
+          <string>Use trace coverage data to assist more accurate disassembling (experimental)</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="layoutValueNotation">
+         <item>
+          <widget class="QLabel" name="labelValueNotation">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
+           <property name="text">
+            <string>Hexadecimal value notation:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QComboBox" name="comboValueNotation">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Maximum" vsizetype="Preferred">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
+           <property name="sizeAdjustPolicy">
+            <enum>QComboBox::AdjustToContentsOnFirstShow</enum>
+           </property>
+           <item>
+            <property name="text">
+             <string>None</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>C/C++</string>
+            </property>
+           </item>
+           <item>
+            <property name="text">
+             <string>MASM</string>
+            </property>
+           </item>
+          </widget>
+         </item>
+        </layout>
        </item>
        <item>
         <widget class="QCheckBox" name="chkNoSourceLinesAutoComments">
@@ -560,7 +828,14 @@
         </widget>
        </item>
        <item>
-        <layout class="QHBoxLayout" name="horizontalLayout_7">
+        <widget class="QCheckBox" name="chkDoubleClickAssemble">
+         <property name="text">
+          <string>Assemble instruction on double-click</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="layoutMaximumModuleNameSize">
          <item>
           <widget class="QLabel" name="lblMaximumModuleNameSize">
            <property name="enabled">
@@ -611,7 +886,7 @@
         </layout>
        </item>
        <item>
-        <spacer name="verticalSpacer_2">
+        <spacer name="verticalSpacerDisasm">
          <property name="orientation">
           <enum>Qt::Vertical</enum>
          </property>
@@ -658,13 +933,6 @@
         </widget>
        </item>
        <item>
-        <widget class="QCheckBox" name="chkPidInHex">
-         <property name="text">
-          <string>Show PID in HEX</string>
-         </property>
-        </widget>
-       </item>
-       <item>
         <widget class="QCheckBox" name="chkSaveLoadTabOrder">
          <property name="text">
           <string>Enable Load/Save Tab Order</string>
@@ -693,9 +961,30 @@
         </widget>
        </item>
        <item>
+        <widget class="QCheckBox" name="chkGraphZoomMode">
+         <property name="text">
+          <string>Graph zoom mode</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkAutoFollowInStack">
+         <property name="text">
+          <string>Auto follow operand in stack</string>
+         </property>
+        </widget>
+       </item>
+       <item>
         <widget class="QCheckBox" name="chkShowExitConfirmation">
          <property name="text">
           <string>Show exit confirmation dialog</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkShowAttachConfirmation">
+         <property name="text">
+          <string>Show attach confirmation dialog</string>
          </property>
         </widget>
        </item>
@@ -707,7 +996,48 @@
         </widget>
        </item>
        <item>
-        <spacer name="verticalSpacer_7">
+        <widget class="QCheckBox" name="chkHideSeasonalIcons">
+         <property name="text">
+          <string>Hide seasonal icons</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkQtHighDpiScaling">
+         <property name="toolTip">
+          <string>Disabling this option will tell Windows that x64dbg is DPI unaware. This might result in blurry results in some configurations.</string>
+         </property>
+         <property name="text">
+          <string>Qt High DPI Scaling</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkWindowLongPath">
+         <property name="text">
+          <string>Full executable path in title</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkNoIcons">
+         <property name="text">
+          <string>Disable icons*</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="chkAutoTraceDump">
+         <property name="toolTip">
+          <string>Dump in trace view consumes significant memory. It is used by many features in trace view that need to search for access to memory. If disabled, it will not be loaded by default. The user can always load the dump manually. Dump in already opened trace tabs are not disabled until you close them.</string>
+         </property>
+         <property name="text">
+          <string>Automatically load dump in trace view</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <spacer name="verticalSpacerGUI">
          <property name="orientation">
           <enum>Qt::Vertical</enum>
          </property>
@@ -727,29 +1057,35 @@
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayout_10">
        <item>
-        <layout class="QVBoxLayout" name="verticalLayout_9">
+        <layout class="QVBoxLayout" name="verticalLayoutSymbolJIT">
          <item>
-          <layout class="QHBoxLayout" name="horizontalLayout_4">
+          <layout class="QHBoxLayout" name="horizontalLayoutSymbol">
            <item>
-            <layout class="QVBoxLayout" name="verticalLayout_3">
+            <layout class="QVBoxLayout" name="verticalLayoutSymbolLabels">
              <item>
-              <widget class="QLabel" name="label_2">
+              <widget class="QLabel" name="lblSymbolStore">
                <property name="text">
                 <string>Symbol Store:</string>
+               </property>
+               <property name="buddy">
+                <cstring>editSymbolStore</cstring>
                </property>
               </widget>
              </item>
              <item>
-              <widget class="QLabel" name="label_3">
+              <widget class="QLabel" name="lblSymbolPath">
                <property name="text">
                 <string>Symbol Path:</string>
+               </property>
+               <property name="buddy">
+                <cstring>editSymbolCache</cstring>
                </property>
               </widget>
              </item>
             </layout>
            </item>
            <item>
-            <layout class="QVBoxLayout" name="verticalLayout_8">
+            <layout class="QVBoxLayout" name="verticalLayoutSymbolEdits">
              <item>
               <widget class="QLineEdit" name="editSymbolStore"/>
              </item>
@@ -768,11 +1104,14 @@
           </widget>
          </item>
          <item>
-          <layout class="QHBoxLayout" name="horizontalLayout">
+          <layout class="QHBoxLayout" name="horizontalLayoutJIT">
            <item>
             <widget class="QLabel" name="label">
              <property name="text">
               <string>JIT:</string>
+             </property>
+             <property name="buddy">
+              <cstring>editJIT</cstring>
              </property>
             </widget>
            </item>
@@ -786,13 +1125,6 @@
           </layout>
          </item>
          <item>
-          <widget class="QCheckBox" name="chkConfirmBeforeAtt">
-           <property name="text">
-            <string>Confirm before attaching</string>
-           </property>
-          </widget>
-         </item>
-         <item>
           <widget class="QLabel" name="lblAdminWarning">
            <property name="text">
             <string>&lt;font color=&quot;red&quot;&gt;DIE SCUM!&lt;/font&gt;</string>
@@ -800,7 +1132,7 @@
           </widget>
          </item>
          <item>
-          <widget class="QGroupBox" name="groupBox_3">
+          <widget class="QGroupBox" name="groupBoxSearchEngineURL">
            <property name="title">
             <string>Search Engine URL</string>
            </property>
@@ -842,7 +1174,14 @@
         </widget>
        </item>
        <item>
-        <spacer name="verticalSpacer_3">
+        <widget class="QCheckBox" name="chkTransparentExceptionStepping">
+         <property name="text">
+          <string>Transparent exception stepping*</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <spacer name="verticalSpacerMisc">
          <property name="orientation">
           <enum>Qt::Vertical</enum>
          </property>
@@ -854,14 +1193,24 @@
          </property>
         </spacer>
        </item>
+       <item>
+        <widget class="QLabel" name="label_3">
+         <property name="text">
+          <string>* Requires debuggee restart</string>
+         </property>
+         <property name="alignment">
+          <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+         </property>
+        </widget>
+       </item>
       </layout>
      </widget>
     </widget>
    </item>
    <item>
-    <layout class="QHBoxLayout" name="horizontalLayout_3">
+    <layout class="QHBoxLayout" name="horizontalLayoutSaveCancel">
      <item>
-      <spacer name="horizontalSpacer">
+      <spacer name="horizontalSpacerSaveCancel">
        <property name="orientation">
         <enum>Qt::Horizontal</enum>
        </property>
@@ -897,18 +1246,7 @@
  <tabstops>
   <tabstop>tabWidget</tabstop>
   <tabstop>chkSystemBreakpoint</tabstop>
-  <tabstop>chkDllLoad</tabstop>
-  <tabstop>chkTlsCallbacks</tabstop>
-  <tabstop>chkDllUnload</tabstop>
   <tabstop>chkEntryBreakpoint</tabstop>
-  <tabstop>chkThreadStart</tabstop>
-  <tabstop>chkDllEntry</tabstop>
-  <tabstop>chkThreadEnd</tabstop>
-  <tabstop>chkAttachBreakpoint</tabstop>
-  <tabstop>chkDebugStrings</tabstop>
-  <tabstop>chkThreadEntry</tabstop>
-  <tabstop>radioSigned</tabstop>
-  <tabstop>radioUnsigned</tabstop>
   <tabstop>radioInt3Short</tabstop>
   <tabstop>radioInt3Long</tabstop>
   <tabstop>radioUd2</tabstop>
@@ -918,9 +1256,9 @@
   <tabstop>chkDisableDatabaseCompression</tabstop>
   <tabstop>chkSaveDatabaseInProgramDirectory</tabstop>
   <tabstop>listExceptions</tabstop>
-  <tabstop>btnAddRange</tabstop>
+  <tabstop>btnIgnoreRange</tabstop>
   <tabstop>btnDeleteRange</tabstop>
-  <tabstop>btnAddLast</tabstop>
+  <tabstop>btnIgnoreLast</tabstop>
   <tabstop>chkArgumentSpaces</tabstop>
   <tabstop>chkTabBetweenMnemonicAndArguments</tabstop>
   <tabstop>chkMemorySpaces</tabstop>
@@ -930,7 +1268,6 @@
   <tabstop>editSymbolCache</tabstop>
   <tabstop>chkSetJIT</tabstop>
   <tabstop>editJIT</tabstop>
-  <tabstop>chkConfirmBeforeAtt</tabstop>
   <tabstop>btnSave</tabstop>
   <tabstop>btnCancel</tabstop>
  </tabstops>
@@ -945,8 +1282,8 @@
    <slot>reject()</slot>
    <hints>
     <hint type="sourcelabel">
-     <x>358</x>
-     <y>252</y>
+     <x>420</x>
+     <y>622</y>
     </hint>
     <hint type="destinationlabel">
      <x>357</x>
@@ -961,8 +1298,8 @@
    <slot>accept()</slot>
    <hints>
     <hint type="sourcelabel">
-     <x>286</x>
-     <y>250</y>
+     <x>320</x>
+     <y>622</y>
     </hint>
     <hint type="destinationlabel">
      <x>279</x>
